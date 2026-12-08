@@ -31,7 +31,7 @@ def main():
 
     # Ensure build deps exist
     subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet",
-                           "PySide6", "pefile", "zstandard", "pyelftools", "pyinstaller"])
+                           "pywebview", "pefile", "zstandard", "pyelftools", "pyinstaller"])
 
     print("Running PyInstaller…")
     subprocess.check_call([sys.executable, "-m", "PyInstaller",

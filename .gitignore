@@ -33,3 +33,6 @@ _welcome*.txt
 build/
 *.manifest
 .venv*/
+
+# UI preview screenshots (CI artifact)
+ui-preview/

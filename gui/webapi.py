@@ -1,0 +1,461 @@
+"""
+NexaResource IDE — pywebview bridge.
+
+Exposes the Qt resource toolkit (core.qt_resources / core.binary) to the
+HTML/CSS/JS frontend in gui/web/. Everything the JS side calls goes through
+the ``Api`` class; methods returning data must stay JSON-serialisable.
+
+pywebview executes js_api calls on worker threads, so all shared state is
+guarded by a lock and the frontend polls ``poll()`` for logs / scan status
+exactly like the Boot Wallpaper Patcher reference UI does.
+"""
+
+import base64
+import binascii
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from gui.version import APP_NAME, APP_VERSION  # noqa: E402
+
+try:
+    import pefile  # noqa: F401  (imported for early failure diagnostics)
+    from core import qt_resources
+    HAVE_CORE = True
+except Exception:  # pragma: no cover - import failure path
+    HAVE_CORE = False
+    qt_resources = None
+
+IMAGE_MIME = {
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+    '.webp': 'image/webp', '.bmp': 'image/bmp', '.ico': 'image/x-icon',
+}
+TEXT_EXTS = {
+    '.qml', '.js', '.json', '.txt', '.md', '.xml', '.qrc', '.html', '.htm', '.css',
+    '.svg', '.ini', '.cfg', '.conf', '.ui', '.qss', '.cpp', '.h', '.hpp', '.c', '.ts',
+    '.yaml', '.yml', '.csv', '.log', '.frag', '.vert', '.glsl',
+}
+TEXT_LIMIT = 512 * 1024
+HEX_PREVIEW = 96
+HEX_VIEW = 4096
+
+
+def _fmt_bytes(n):
+    n = int(n or 0)
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    if n < 1024 * 1024 * 1024:
+        return f"{n / 1024 / 1024:.1f} MB"
+    return f"{n / 1024 / 1024 / 1024:.2f} GB"
+
+
+def _hexdump(data, base=0, limit=4096):
+    data = data[:limit]
+    lines = []
+    for off in range(0, len(data), 16):
+        chunk = data[off:off + 16]
+        hexbytes = ' '.join(f'{b:02X}' for b in chunk)
+        # pad second group for short lines
+        if len(chunk) > 8:
+            hexbytes = hexbytes[:23] + ' ' + hexbytes[23:]
+        ascii_part = ''.join(chr(b) if 32 <= b < 127 else '.' for b in chunk)
+        lines.append(f'{base + off:08X}: {hexbytes:<48}  {ascii_part}')
+    if len(data) == limit and limit < 10**9:
+        lines.append('… (truncated preview)')
+    return '\n'.join(lines)
+
+
+class Api:
+    """Methods here are exposed to JavaScript as window.pywebview.api.*"""
+
+    def __init__(self):
+        self.window = None          # injected by run_gui_web after window creation
+        self._lock = threading.Lock()
+        self._logs = []             # [{'level','msg'}]
+        self._cursor = 0            # poll() read position
+        self._data = None           # bytes of the loaded binary
+        self._pools = []            # heavy pool dicts (with files)
+        self._path = None
+        self._scan = {'running': False, 'done': False, 'progress': 0, 'msg': '',
+                      'error': None, 'fileName': None, 'filePath': None, 'pools': []}
+        self._extract_done = None
+        self._max_state = False
+
+    # ── internal ────────────────────────────────────────────────────
+    def _log(self, level, msg):
+        with self._lock:
+            self._logs.append({'level': level, 'msg': str(msg)})
+            if len(self._logs) > 600:
+                self._logs = self._logs[-400:]
+                self._cursor = max(0, self._cursor - 200)
+
+    def _reset_scan(self, path):
+        with self._lock:
+            self._scan = {'running': True, 'done': False, 'progress': 2,
+                          'msg': 'Opening binary…', 'error': None,
+                          'fileName': os.path.basename(path) if path else None,
+                          'filePath': path, 'pools': []}
+            self._extract_done = None
+
+    def _file_info(self, pool_index, file_index):
+        if not self._pools or not (0 <= pool_index < len(self._pools)):
+            raise IndexError(f'Pool index out of range: {pool_index}')
+        files = self._pools[pool_index].get('files', [])
+        if not (0 <= file_index < len(files)):
+            raise IndexError(f'File index out of range: {file_index}')
+        return files[file_index]
+
+    def _read_raw(self, pool_index, file_index):
+        info = self._file_info(pool_index, file_index)
+        if self._data is None:
+            raise RuntimeError('No binary loaded')
+        raw = qt_resources.read_file(self._data, info)
+        if raw is None and info.get('compressed'):
+            # Fall back to the stored payload even if decompression failed
+            entry = info.get('entry_offset', 0)
+            size = info.get('size', 0)
+            if entry and size and qt_resources.in_range(self._data, entry + 4, size):
+                raw = bytes(self._data[entry + 4: entry + 4 + size])
+        return info, raw
+
+    # ── lifecycle / housekeeping ───────────────────────────────────
+    def hello(self):
+        return {'name': APP_NAME, 'version': APP_VERSION, 'core': HAVE_CORE}
+
+    def current_path(self):
+        return {'path': self._path or ''}
+
+    def poll(self):
+        """Frontend calls this ~4×/s. Returns new logs + scan status + extract result."""
+        with self._lock:
+            new_logs = self._logs[self._cursor:]
+            self._cursor = len(self._logs)
+            scan = dict(self._scan)
+            if not scan.get('done'):
+                scan['pools'] = []
+            extract = self._extract_done
+            self._extract_done = None
+        return {'logs': new_logs, 'scan': scan, 'extract': extract}
+
+    # ── dialogs & actions ──────────────────────────────────────────
+    def start_scan(self, path=None):
+        if not HAVE_CORE:
+            return {'started': False, 'error': 'core modules failed to import — see Output'}
+        if path is None:
+            path = self._pick_open_dialog()
+            if not path:
+                return {'cancelled': True}
+        self._reset_scan(path)
+        threading.Thread(target=self._scan_worker, args=(path,), daemon=True).start()
+        return {'started': True, 'filePath': path, 'fileName': os.path.basename(path)}
+
+    def _pick_open_dialog(self):
+        if self.window is None:
+            return None
+        try:
+            import webview
+            result = self.window.create_file_dialog(
+                webview.OPEN_DIALOG,
+                allow_multiple=False,
+                file_types=('PE binaries (*.exe;*.dll;*.bin;*.qrc)', 'All files (*.*)'),
+            )
+        except Exception:
+            self._log('err', 'Open dialog failed:\n' + traceback.format_exc())
+            return None
+        if not result:
+            return None
+        return result[0] if isinstance(result, (list, tuple)) else str(result)
+
+    def _pick_save_dialog(self, default_name):
+        if self.window is None:
+            return None
+        try:
+            import webview
+            result = self.window.create_file_dialog(
+                webview.SAVE_DIALOG,
+                save_filename=default_name or 'resource.bin',
+                file_types=('All files (*.*)',),
+            )
+        except Exception:
+            self._log('err', 'Save dialog failed:\n' + traceback.format_exc())
+            return None
+        if not result:
+            return None
+        return result[0] if isinstance(result, (list, tuple)) else str(result)
+
+    def _pick_folder_dialog(self):
+        if self.window is None:
+            return None
+        try:
+            import webview
+            result = self.window.create_file_dialog(webview.FOLDER_DIALOG, allow_multiple=False)
+        except Exception:
+            self._log('err', 'Folder dialog failed:\n' + traceback.format_exc())
+            return None
+        if not result:
+            return None
+        return result[0] if isinstance(result, (list, tuple)) else str(result)
+
+    def _scan_worker(self, path):
+        t0 = time.time()
+        try:
+            self._log('info', f'Opening {path}…')
+            size = os.path.getsize(path)
+            self._log('info', f'{_fmt_bytes(size)} on disk')
+            with self._lock:
+                self._scan.update(progress=18, msg='Reading binary…')
+            with open(path, 'rb') as fh:
+                self._data = fh.read()
+            with self._lock:
+                self._scan.update(progress=38, msg='Scanning for Qt resource pools…')
+            self._log('info', 'Scanning for registered qres pools (v1/v2/v3)…')
+            pools = qt_resources.scan_resources(path)
+            with self._lock:
+                self._scan.update(progress=80, msg='Processing pool metadata…')
+            summary = []
+            for p in pools:
+                files = p.get('files', [])
+                total = sum(int(f.get('size', 0)) for f in files)
+                p['file_count'] = len(files)
+                p['total_size'] = total
+                summary.append({'version': p.get('version', 3), 'file_count': len(files),
+                                'total_size': total})
+            self._pools = pools
+            self._path = path
+            dt = time.time() - t0
+            self._log('ok', f'Scan complete in {dt:.1f}s — {len(pools)} pool(s), '
+                            f'{sum(s["file_count"] for s in summary):,} files')
+            with self._lock:
+                self._scan.update(running=False, done=True, progress=100,
+                                  msg='Scan complete', error=None, pools=summary)
+        except Exception as exc:
+            traceback.print_exc()
+            self._log('err', f'Scan failed: {exc}')
+            self._data = None
+            self._pools = []
+            with self._lock:
+                self._scan.update(running=False, done=True, progress=0,
+                                  msg='Scan failed', error=str(exc), pools=[])
+
+    # ── data queries ───────────────────────────────────────────────
+    def get_files(self, pool_index):
+        try:
+            idx = int(pool_index)
+        except (TypeError, ValueError):
+            return {'files': [], 'error': 'bad pool index'}
+        if not (0 <= idx < len(self._pools)):
+            return {'files': [], 'error': 'pool index out of range'}
+        files = []
+        for f in self._pools[idx].get('files', []):
+            files.append({'name': f.get('name', ''), 'path': f.get('path', ''),
+                          'size': int(f.get('size', 0)),
+                          'entry_offset': int(f.get('entry_offset', 0)),
+                          'flags': int(f.get('flags', 0)),
+                          'compressed': bool(f.get('compressed'))})
+        return {'files': files}
+
+    def read_resource(self, pool_index, file_index):
+        try:
+            info, raw = self._read_raw(int(pool_index), int(file_index))
+        except Exception as exc:
+            return {'kind': 'error', 'msg': str(exc)}
+        if raw is None:
+            return {'kind': 'error', 'msg': 'Unable to read/decompress this payload'}
+
+        name = info.get('name') or os.path.basename(info.get('path') or 'file')
+        ext = os.path.splitext(name)[1].lower()
+        size = len(raw)
+
+        if ext in IMAGE_MIME:
+            b64 = base64.b64encode(raw).decode('ascii')
+            return {'kind': 'image', 'name': name, 'size': size,
+                    'dataUrl': f'data:{IMAGE_MIME[ext]};base64,{b64}'}
+        if ext == '.svg':
+            text = raw.decode('utf-8', errors='replace')
+            b64 = base64.b64encode(raw).decode('ascii')
+            return {'kind': 'image', 'name': name, 'size': size, 'svgText': text[:TEXT_LIMIT],
+                    'dataUrl': f'data:image/svg+xml;base64,{b64}'}
+        if ext in TEXT_EXTS:
+            text = raw[:TEXT_LIMIT].decode('utf-8', errors='replace')
+            truncated = len(raw) > TEXT_LIMIT
+            if truncated:
+                text += '\n\n… (truncated — payload exceeds 512 KB)'
+            return {'kind': 'text', 'name': name, 'size': size, 'text': text,
+                    'lang': ext.lstrip('.') or 'txt'}
+        # Binary → hex view of the head, plus a note
+        return {'kind': 'hex', 'name': name, 'size': size,
+                'dump': _hexdump(raw, 0, HEX_VIEW),
+                'note': f'first {min(HEX_VIEW, size):,} of {size:,} bytes'}
+
+    def preview_bytes(self, pool_index, file_index, count=HEX_PREVIEW):
+        try:
+            info, raw = self._read_raw(int(pool_index), int(file_index))
+        except Exception as exc:
+            return {'text': f'preview unavailable: {exc}', 'note': ''}
+        if raw is None:
+            return {'text': 'preview unavailable (decompress failed)', 'note': ''}
+        try:
+            n = max(16, min(int(count), 512))
+        except (TypeError, ValueError):
+            n = HEX_PREVIEW
+        return {'text': _hexdump(raw, 0, n), 'note': f'first {min(n, len(raw))} of {len(raw):,} bytes'}
+
+    # ── extraction / export ────────────────────────────────────────
+    def extract_selected(self, pool_index, file_index):
+        try:
+            info, raw = self._read_raw(int(pool_index), int(file_index))
+        except Exception as exc:
+            return {'path': None, 'error': str(exc)}
+        if raw is None:
+            return {'path': None, 'error': 'read/decompress failed'}
+        default = (info.get('name') or 'resource.bin').replace('/', '_')
+        target = self._pick_save_dialog(default)
+        if not target:
+            return {'path': None}
+        try:
+            with open(target, 'wb') as fh:
+                fh.write(raw)
+        except OSError as exc:
+            return {'path': None, 'error': str(exc)}
+        self._log('ok', f'Extracted {info.get("path") or info.get("name")} → {target}')
+        return {'path': target}
+
+    def extract_all(self):
+        if not self._path or not self._pools:
+            return {'started': False, 'error': 'Open a binary first'}
+        dest = self._pick_folder_dialog()
+        if not dest:
+            return {'started': False}
+        src = self._path
+        pools = list(self._pools)
+        threading.Thread(target=self._extract_worker, args=(src, pools, dest), daemon=True).start()
+        return {'started': True, 'dir': dest}
+
+    def _extract_worker(self, src, pools, dest):
+        total = 0
+        try:
+            for i, pool in enumerate(pools):
+                pool_dir = os.path.join(dest, f'pool_{i + 1}')
+                os.makedirs(pool_dir, exist_ok=True)
+                try:
+                    results = qt_resources.extract_pool_resources(src, pool, pool_dir)
+                    count = len(results) if isinstance(results, list) else int(results or 0)
+                except Exception as exc:
+                    count = 0
+                    self._log('err', f'Pool {i + 1}: extraction failed — {exc}')
+                total += count
+                self._log('info', f'Pool {i + 1}: extracted {count} files → {pool_dir}')
+            self._log('ok', f'Extract All complete — {total} files → {dest}')
+            with self._lock:
+                self._extract_done = {'done': True, 'count': total, 'dir': dest}
+        except Exception as exc:
+            self._log('err', f'Extract All failed: {exc}')
+            with self._lock:
+                self._extract_done = {'done': True, 'count': total, 'dir': dest, 'error': str(exc)}
+
+    def save_editor_copy(self, filename, content):
+        target = self._pick_save_dialog(os.path.basename(filename or 'resource.qml'))
+        if not target:
+            return {'path': None}
+        try:
+            with open(target, 'w', encoding='utf-8') as fh:
+                fh.write(content or '')
+        except OSError as exc:
+            return {'path': None, 'error': str(exc)}
+        self._log('ok', f'Saved a copy → {target}')
+        return {'path': target}
+
+    # ── window chrome ──────────────────────────────────────────────
+    def win_minimize(self):
+        try:
+            if self.window is not None:
+                self.window.minimize()
+            return {'ok': True}
+        except Exception as exc:
+            return {'ok': False, 'msg': str(exc)}
+
+    def win_toggle_max(self):
+        try:
+            if self.window is None:
+                return {'ok': False, 'msg': 'no window'}
+            if self._max_state:
+                self.window.restore()
+            else:
+                self.window.maximize()
+            self._max_state = not self._max_state
+            return {'ok': True, 'maximized': self._max_state}
+        except Exception as exc:
+            return {'ok': False, 'msg': str(exc)}
+
+    def win_close(self):
+        try:
+            if self.window is not None:
+                self.window.destroy()
+            return {'ok': True}
+        except Exception as exc:
+            return {'ok': False, 'msg': str(exc)}
+
+    # ── acrylic / DWM (Windows only) ───────────────────────────────
+    def set_acrylic(self, on):
+        if os.name != 'nt':
+            return {'ok': False, 'msg': 'Acrylic is available on Windows 10/11 only'}
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            on = bool(on)
+            user32 = ctypes.windll.user32
+            hwnd = user32.FindWindowW(None, APP_NAME)
+            if not hwnd:
+                return {'ok': False, 'msg': f'Window "{APP_NAME}" not found'}
+
+            class ACCENT_POLICY(ctypes.Structure):
+                _fields_ = [('AccentState', wintypes.DWORD),
+                            ('AccentFlags', wintypes.DWORD),
+                            ('GradientColor', wintypes.DWORD),
+                            ('AnimationId', wintypes.DWORD)]
+
+            class WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
+                _fields_ = [('Attribute', wintypes.DWORD),
+                            ('Data', ctypes.POINTER(ACCENT_POLICY)),
+                            ('SizeOfData', ctypes.c_size_t)]
+
+            ACCENT_DISABLED = 0
+            ACCENT_ENABLE_ACRYLIC = 4
+            WCA_ACCENT_POLICY = 19
+
+            accent = ACCENT_POLICY()
+            if on:
+                accent.AccentState = ACCENT_ENABLE_ACRYLIC
+                accent.AccentFlags = 2                 # draw all borders
+                accent.GradientColor = 0xCC0E0E12       # AABBGGRR — dark tint ~80% alpha
+            else:
+                accent.AccentState = ACCENT_DISABLED
+                accent.GradientColor = 0
+            data = WINDOWCOMPOSITIONATTRIBDATA()
+            data.Attribute = WCA_ACCENT_POLICY
+            data.Data = ctypes.pointer(accent)
+            data.SizeOfData = ctypes.sizeof(accent)
+            result = user32.SetWindowCompositionAttribute(hwnd, ctypes.pointer(data))
+            if result == 0:
+                return {'ok': False, 'msg': 'SetWindowCompositionAttribute rejected the request'}
+
+            # Rounded corners (Win11 DWM) + dark immersive frame
+            try:
+                dwm = ctypes.windll.dwmapi
+                corner = wintypes.DWORD(2)             # DWMWCP_ROUND
+                dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
+                dark = wintypes.DWORD(1)               # DWMWA_USE_IMMERSIVE_DARK_MODE
+                dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+            except Exception:
+                pass
+            return {'ok': True, 'active': on}
+        except Exception as exc:
+            return {'ok': False, 'msg': f'Acrylic failed: {exc}'}

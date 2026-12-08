@@ -52,7 +52,24 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NexaResourceIDE-Windows-3.0.0
+          name: NexaResourceIDE-Windows-3.1.0
           path: dist/NexaResourceIDE.exe
           if-no-files-found: error
+          retention-days: 30
+
+      - name: UI preview screenshots (playwright)
+        continue-on-error: true
+        run: |
+          pip install playwright
+          python -m playwright install chromium
+          python tools/screenshot_ui.py
+
+      - name: Upload UI preview
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexaResourceIDE-UI-Preview
+          path: ui-preview/*.png
+          if-no-files-found: warn
           retention-days: 30

@@ -8,62 +8,71 @@ application, and it will discover the `qres` pools, list every file inside
 them (QML, JavaScript, images, SVGs, JSON, QSS…), and let you inspect, edit,
 extract and patch them.
 
-Built with **PySide6** · Design System v3
+Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & acrylic design system
+(legacy PySide6 UI still ships in-repo — see *Legacy UI*).
 
 ---
 
 ## Features
 
-- **Binary loading** — open a PE file (or drag & drop one onto the window) and
-  it is scanned in the background with progress reporting.
+- **Frameless glass window** — custom title bar, near-black gradient,
+  translucent blurred cards, ambient rain-on-glass canvas FX, custom glow
+  cursor and a settings popup (rain / light bands / edge comet / cursor
+  spotlight / Windows acrylic blur via DWM).
+- **Binary loading** — open a PE file (Ctrl+O or drag & drop); it is scanned
+  on a background thread with live Output-panel logging.
 - **Pool browser** — every Qt resource pool found in the image is listed with
-  version, file count and payload size; selecting one populates the resource
-  tree and a per-type outline breakdown.
-- **Resource tree** — hierarchical view with size column and colour-coded file
-  glyphs per type; double-click to open, right-click to extract.
+  version, file count, payload size and a deterministic sparkline.
+- **Resource tree** — collapsible directory tree with instant `/`-filter
+  (flat match list) and per-file icons; single click selects, double click opens.
 - **Viewers & editors**
-  - QML / JS — syntax-highlighted editor with line numbers
-  - Images (PNG/JPG/…) — inline viewer
-  - SVG — vector viewer
-  - JSON / text — plain view
-  - Hex inspector — first 8 KB with byte-offset view in the sidebar
-  - Image metadata, properties table and file card for the selected resource
-- **Extract & patch** — dump selected or all resources to disk, and write
-  edited resources back into the binary.
-- **Search** — filter by name or path across all pools (`Ctrl+F`).
-- **Command palette** — quick access to every action (`Ctrl+K`).
-- **Recent files** — persisted in `QSettings` for one-click re-open.
-- **Bottom panel** — timestamped output log, terminal with commands
-  (`help`, `pools`, `resources`, `open`, `analyze`, `clear`), debug console and
-  problems tab.
+  - QML / JS / JSON / text — syntax-highlighted editor (ghost-caret textarea
+    over a highlighted layer) with one-click “Save a copy…”
+  - Images (PNG/JPG/GIF/WEBP/BMP/ICO) — inline checkerboard viewer
+  - SVG — rendered inline
+  - Binary — hex view (colorized offsets / ASCII gutter)
+  - Always-on inspector card: type chip, properties table, 96-byte hex preview
+- **Extract** — dump selected resources (save dialog) or every payload from
+  every pool (`Extract All…`) with a success modal + confetti.
+- **Command palette** — `Ctrl+K` fuzzy command launcher.
+- **Recent files** — persisted locally for one-click re-open.
+- **Bottom dock** — timestamped output log + built-in terminal
+  (`help`, `pools`, `resources`, `open`, `analyze`, `extract`, `clear`).
+- **Status bar** — live counts (pools / files / bytes), file chip, READY /
+  SCANNING pill.
 
 ## Quick start
 
 ```bash
 # 1. Create a venv and install dependencies
-python setup_venv.py
-
-#    …or manually:
 python -m venv venv
-venv/Scripts/pip install PySide6 pefile zstandard pyelftools   # Windows
-# venv/bin/pip install PySide6 pefile zstandard pyelftools     # Linux/macOS
+venv/Scripts/pip install -r requirements.txt   # Windows
+# venv/bin/pip install -r requirements.txt     # Linux/macOS
 
 # 2. Run
-python run_gui.py        # adds venv site-packages to sys.path
-# or
-python run.py
+python run_gui.py
 ```
 
-Requirements: Python 3.9+, a Qt-capable PySide6 install, `pefile` and
-`zstandard`.
+Requirements: Python 3.9+ with **WebView2** (bundled with Microsoft Edge on
+Windows 10/11), `pywebview`, `pefile` and `zstandard`.
+
+### Legacy Qt UI
+
+The previous PySide6 interface is still available:
+
+```bash
+venv/Scripts/pip install -r requirements-qt.txt
+python run_gui.py --legacy-qt
+```
 
 ## Building the Windows EXE
 
 **Option A — pre-built (CI):** every push to the development branch runs
 `.github/workflows/windows-exe.yml` on `windows-latest`. Grab the
-`NexaResourceIDE-Windows-3.0.0` artifact from the **Windows EXE** workflow run
+`NexaResourceIDE-Windows-3.1.0` artifact from the **Windows EXE** workflow run
 (GitHub → Actions). It contains a single, windowed `NexaResourceIDE.exe`
-(icon, version metadata 3.0.0.0).
+(icon, version metadata 3.1.0.0). The frozen exe boots the webview UI;
+`--version` prints and exits without opening a window (used by CI).
 
 **Option B — local build:** on a Windows machine with Python 3.9+:
 
@@ -88,23 +97,24 @@ branded multi-resolution `assets/icon.ico`, and embedded file metadata from
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+O` | Open binary |
-| `F5` | Analyze current binary |
-| `Ctrl+F` | Search resources |
+| `F5` | Analyze / rescan current binary |
+| `Ctrl+F` or `Ctrl+/` | Focus the resource filter |
 | `Ctrl+K` | Command palette |
-| `Ctrl+S` | Save active editor |
-| `Ctrl+Shift+F` | Format QML |
-| `Ctrl+B` | Toggle sidebar |
-| `Ctrl+Shift+I` | Toggle inspector |
-| `Ctrl+\`` | Toggle bottom panel |
-| `/` | Focus resource search |
-| `Ctrl+Q` | Quit |
+| `Ctrl+S` | “Save a copy…” of the active editor |
+| `Ctrl+W` | Close the active tab |
+| `Ctrl+`\` | Toggle the bottom dock |
+| `Esc` | Close palette / settings / modal |
 
 ## Layout
 
 ```
 ├── gui/
-│   ├── main_pyside.py   # Main window, all views & panels (PySide6)
-│   ├── theme.py         # Design System v3 (palette, QSS, helpers)
+│   ├── web/             # WebView frontend (index.html, style.css, app.js)
+│   ├── webapi.py        # pywebview JS↔Python bridge (scan/extract/save)
+│   ├── webshell.py      # Frameless transparent window creation
+│   ├── version.py       # Single source of APP_NAME / APP_VERSION
+│   ├── main_pyside.py   # Legacy PySide6 UI (--legacy-qt)
+│   ├── theme.py         # Legacy Qt Design System v3
 │   ├── main.py          # Legacy Tkinter prototype
 │   └── main_tk.py       # Legacy Tkinter prototype (alt)
 ├── core/
