@@ -45,8 +45,10 @@ except ImportError:  # running with gui/ itself on sys.path
 # All visual values live in gui/theme.py. These aliases keep the rest of
 # the file (and any external skin) reading the same names as before.
 
-APP_NAME = "NexaResource IDE"
-APP_VERSION = "3.0.0"
+try:
+    from gui.version import APP_NAME, APP_VERSION  # single source of truth
+except Exception:
+    APP_NAME, APP_VERSION = "NexaResource IDE", "3.1.0"
 
 COLOR_BG_MAIN = ui.BG
 COLOR_BG_SECONDARY = ui.BG2
