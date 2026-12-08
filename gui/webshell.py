@@ -57,7 +57,7 @@ def launch():
         kwargs['frameless'] = False
         window = webview.create_window(APP_NAME, index, **kwargs)
 
-    api.window = window
+    api._window = window
 
     try:
         webview.start(debug=False)
