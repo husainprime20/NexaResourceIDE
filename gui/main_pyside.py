@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (
     QFrame, QScrollArea, QSizePolicy, QGraphicsOpacityEffect, QToolBar,
     QMenuBar, QTableWidget, QTableWidgetItem, QHeaderView,
     QStackedWidget, QProgressDialog, QInputDialog, QColorDialog, QFontDialog,
-    QSplitterHandle, QScrollBar, QStyle, QStyleOption, QAbstractItemView, QTabBar
+    QSplitterHandle, QScrollBar, QStyle, QStyleOption, QAbstractItemView, QTabBar,
+    QDialog
 )
 from PySide6.QtCore import (
     Qt, QSize, QTimer, QUrl, QSettings, Signal, QPropertyAnimation, QEasingCurve,
@@ -45,7 +46,7 @@ except ImportError:  # running with gui/ itself on sys.path
 # the file (and any external skin) reading the same names as before.
 
 APP_NAME = "NexaResource IDE"
-APP_VERSION = "2.1.0"
+APP_VERSION = "3.0.0"
 
 COLOR_BG_MAIN = ui.BG
 COLOR_BG_SECONDARY = ui.BG2
@@ -259,7 +260,7 @@ class ActivityButton(QPushButton):
         super().__init__(parent)
         self.icon_name = icon
         self.setObjectName("rail_button")
-        self.setFixedSize(38, 38)
+        self.setFixedSize(44, 44)
         self.setCheckable(True)
         self.setFlat(True)
         self.setCursor(Qt.PointingHandCursor)
@@ -547,15 +548,247 @@ class ActionCard(QFrame):
         p.drawText(QRectF(r.right() - 30, r.y() + 22, 18, 16), Qt.AlignCenter, "→")
 
 
+
+# ─── v3 Widgets ──────────────────────────────────────────────────────
+
+class HeroBand(QFrame):
+    """Gradient hero with painted wave + stats slots."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("welcome_band")
+        self.setMinimumHeight(168)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        grad = QLinearGradient(r.topLeft(), r.bottomRight())
+        grad.setColorAt(0, QColor("#13202E"))
+        grad.setColorAt(0.55, QColor("#1A1B3A"))
+        grad.setColorAt(1, QColor("#0E2A33"))
+        p.setBrush(grad)
+        p.setPen(QPen(QColor(ui.BORDER), 1.0))
+        p.drawRoundedRect(r, 14, 14)
+        # wave lines
+        import math as _m
+        w, h = self.width(), self.height()
+        for idx, (col, amp, ph) in enumerate([
+            (QColor(34, 211, 238, 90), 18, 0.0),
+            (QColor(139, 124, 246, 70), 26, 1.4),
+            (QColor(34, 211, 238, 40), 34, 2.8),
+        ]):
+            path = QPainterPath()
+            for x in range(0, int(w), 8):
+                y = h - 28 + _m.sin(x / w * 6.28 + ph) * amp * (x / max(w,1))
+                if x == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            p.setPen(QPen(col, 1.4))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+        # dots row
+        p.setPen(Qt.NoPen)
+        for i in range(28):
+            x = 24 + i * (w - 48) / 27
+            p.setBrush(QColor(255,255,255, 18))
+            p.drawEllipse(QPointF(x, h - 10), 1.2, 1.2)
+
+
+class StatCard(QFrame):
+    def __init__(self, label, value="0", accent=COLOR_ACCENT, parent=None):
+        super().__init__(parent)
+        self.setObjectName("stat_card")
+        self.setMinimumHeight(64)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        col = QVBoxLayout(self)
+        col.setContentsMargins(14, 10, 14, 10)
+        col.setSpacing(2)
+        self._accent = QColor(accent)
+        self.value_label = QLabel(value)
+        self.value_label.setObjectName("stat_value")
+        self.value_label.setStyleSheet(f"color: {accent};")
+        col.addWidget(self.value_label)
+        lab = QLabel(label.upper())
+        lab.setObjectName("stat_label")
+        col.addWidget(lab)
+    def set_value(self, v):
+        self.value_label.setText(str(v))
+
+
+class EmptyState(QWidget):
+    """Icon + title + subtitle + optional action button, centered."""
+    def __init__(self, icon, title, subtitle, action_text=None, on_action=None, parent=None):
+        super().__init__(parent)
+        col = QVBoxLayout(self)
+        col.setContentsMargins(20, 24, 20, 24)
+        col.setSpacing(6)
+        col.setAlignment(Qt.AlignCenter)
+        ic = QLabel(icon)
+        ic.setObjectName("empty_icon")
+        ic.setAlignment(Qt.AlignCenter)
+        col.addWidget(ic)
+        t = QLabel(title)
+        t.setObjectName("empty_title")
+        t.setAlignment(Qt.AlignCenter)
+        col.addWidget(t)
+        s = QLabel(subtitle)
+        s.setObjectName("empty_sub")
+        s.setAlignment(Qt.AlignCenter)
+        s.setWordWrap(True)
+        col.addWidget(s)
+        if action_text and on_action:
+            btn = QPushButton(action_text)
+            btn.setObjectName("ghost_button")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(on_action)
+            row = QHBoxLayout()
+            row.addStretch()
+            row.addWidget(btn)
+            row.addStretch()
+            col.addLayout(row)
+
+
+def make_section_header(title, count_text=None, parent=None):
+    frame = QFrame(parent)
+    frame.setObjectName("section_header")
+    frame.setFixedHeight(36)
+    row = QHBoxLayout(frame)
+    row.setContentsMargins(14, 0, 10, 0)
+    row.setSpacing(8)
+    label = QLabel(title.upper())
+    label.setObjectName("section_title")
+    row.addWidget(label)
+    if count_text is not None:
+        badge = QLabel(str(count_text))
+        badge.setObjectName("section_count")
+        row.addWidget(badge)
+        frame.count_badge = badge
+    row.addStretch()
+    return frame
+
+
+def file_glyph(name):
+    n = (name or "").lower()
+    if n.endswith(".qml"): return "◆"
+    if n.endswith((".js", ".mjs")): return "JS"
+    if n.endswith((".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")): return "▣"
+    if n.endswith(".svg"): return "◈"
+    if n.endswith((".json", ".xml")): return "{}"
+    if n.endswith((".qss", ".css")): return "#"
+    if n.endswith((".txt", ".md")): return "≡"
+    return "▤"
+
+
+
 # ─── Main Window ──────────────────────────────────────────────────────
-# ─── Main Window ──────────────────────────────────────────────────────
+
+class CommandPalette(QDialog):
+    """Ctrl+K quick command palette — type to filter, Enter to run."""
+
+    def __init__(self, commands, parent=None):
+        super().__init__(parent)
+        self._commands = commands
+        self.setObjectName("command_palette")
+        self.setWindowFlags(Qt.Popup | Qt.FramelessWindowHint)
+        self.setModal(True)
+        self.resize(560, 400)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        frame = QFrame()
+        frame.setObjectName("palette_frame")
+        outer.addWidget(frame)
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        self.input = QLineEdit()
+        self.input.setObjectName("palette_input")
+        self.input.setPlaceholderText("Type a command…")
+        self.input.textChanged.connect(self._refilter)
+        self.input.installEventFilter(self)
+        layout.addWidget(self.input)
+
+        self.list = QListWidget()
+        self.list.setObjectName("palette_list")
+        self.list.setUniformRowHeights(True)
+        self.list.setFocusPolicy(Qt.NoFocus)
+        self.list.itemDoubleClicked.connect(lambda _item: self._activate())
+        layout.addWidget(self.list)
+
+        self.empty = QLabel("No matching commands")
+        self.empty.setObjectName("palette_empty")
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setVisible(False)
+        layout.addWidget(self.empty)
+
+        self._visible_rows = []
+        self._refilter("")
+
+    @staticmethod
+    def _matches(needle, haystack):
+        it = iter(haystack.lower())
+        return all(ch in it for ch in needle.lower())
+
+    def _refilter(self, text):
+        needle = text.strip()
+        self.list.clear()
+        self._visible_rows = []
+        for label, hint, slot in self._commands:
+            if needle and not (self._matches(needle, label) or needle.lower() in label.lower()):
+                continue
+            row = QListWidgetItem(f"  {label}")
+            row.setToolTip(hint)
+            row.setData(Qt.UserRole, slot)
+            self.list.addItem(row)
+            self._visible_rows.append(slot)
+        self.list.setVisible(bool(self.list.count()))
+        self.empty.setVisible(not self.list.count())
+        if self.list.count():
+            self.list.setCurrentRow(0)
+
+    def eventFilter(self, obj, event):
+        if obj is self.input and event.type() == QEvent.KeyPress:
+            if event.key() in (Qt.Key_Down, Qt.Key_Up):
+                row = self.list.currentRow()
+                row += 1 if event.key() == Qt.Key_Down else -1
+                self.list.setCurrentRow(max(0, min(self.list.count() - 1, row)))
+                return True
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                self._activate()
+                return True
+            if event.key() == Qt.Key_Escape:
+                self.close()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _activate(self):
+        item = self.list.currentItem()
+        if item is None:
+            return
+        slot = item.data(Qt.UserRole)
+        self.close()
+        if callable(slot):
+            slot()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        parent = self.parentWidget()
+        if parent is not None:
+            geo = parent.geometry()
+            self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 90)
+        self.input.setFocus()
+
 
 class NexaResourceIDE(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
-        self.resize(1700, 1050)
-        self.setMinimumSize(1300, 850)
+        self.resize(1680, 1020)
+        self.setMinimumSize(1280, 820)
+        self.setAcceptDrops(True)
 
         # State
         self.file_path = None
@@ -584,6 +817,23 @@ class NexaResourceIDE(QMainWindow):
         self.apply_global_styles()
         self.log("NexaResource IDE initialized. Ready to load a binary.")
 
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.toLocalFile() and os.path.isfile(url.toLocalFile()):
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event):
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if path and os.path.isfile(path):
+                self.settings.setValue("last_dir", os.path.dirname(path))
+                self.start_scan(path)
+                self.status_msg.setText(f"Dropped: {os.path.basename(path)}")
+                return
+
     def init_ui(self):
         # ── Main container ──────────────────────────────────────────
         central_widget = QWidget()
@@ -593,21 +843,21 @@ class NexaResourceIDE(QMainWindow):
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         self.main_layout.setSpacing(0)
 
-        # ── Activity rail ───────────────────────────────────────────
+        # ── Activity rail (60px, logo + 5 views + settings) ─────────
         self.activity_bar = QFrame()
         self.activity_bar.setObjectName("activity_bar")
         self.activity_bar.setFixedWidth(ui.RAIL_W)
         activity_layout = QVBoxLayout(self.activity_bar)
-        activity_layout.setContentsMargins(0, 12, 0, 12)
-        activity_layout.setSpacing(6)
+        activity_layout.setContentsMargins(0, 10, 0, 10)
+        activity_layout.setSpacing(4)
 
-        self.logo_label = QLabel("Q")
+        self.logo_label = QLabel("N")
         self.logo_label.setObjectName("brand_tile")
         self.logo_label.setAlignment(Qt.AlignCenter)
-        self.logo_label.setFixedSize(36, 36)
-        self.logo_label.setToolTip(f"{APP_NAME} {APP_VERSION}")
+        self.logo_label.setFixedSize(38, 38)
+        self.logo_label.setToolTip(f"{APP_NAME} {APP_VERSION} — Qt resource workbench")
         activity_layout.addWidget(self.logo_label, 0, Qt.AlignHCenter)
-        activity_layout.addSpacing(18)
+        activity_layout.addSpacing(14)
 
         self.btn_explorer = ActivityButton("explorer")
         self.btn_search = ActivityButton("search")
@@ -615,15 +865,14 @@ class NexaResourceIDE(QMainWindow):
         self.btn_debug = ActivityButton("play")
         self.btn_extensions = ActivityButton("grid")
         self.btn_settings = ActivityButton("settings")
-
         self.btn_explorer.setChecked(True)
 
         rail_items = (
-            (self.btn_explorer, "Explorer", "Explorer"),
-            (self.btn_search, "Search", "Search resources"),
-            (self.btn_source, "Resources", "Source control"),
-            (self.btn_debug, "Debug", "Run & Debug"),
-            (self.btn_extensions, "Extensions", "Extensions"),
+            (self.btn_explorer, "Explorer", "Explorer — pools & resource tree (Ctrl+Shift+E)"),
+            (self.btn_search, "Search", "Search resources (Ctrl+F)"),
+            (self.btn_source, "Pools", "Pool overview"),
+            (self.btn_debug, "Debug", "Run & debug console"),
+            (self.btn_extensions, "Tools", "Tools & extensions"),
         )
         for btn, caption, tip in rail_items:
             btn.setToolTip(tip)
@@ -631,11 +880,9 @@ class NexaResourceIDE(QMainWindow):
             activity_layout.addWidget(RailItem(btn, caption), 0, Qt.AlignHCenter)
 
         activity_layout.addStretch()
-
-        self.btn_settings.setToolTip("Settings")
+        self.btn_settings.setToolTip("Settings & about")
         self.btn_settings.clicked.connect(self.on_activity_changed)
         activity_layout.addWidget(RailItem(self.btn_settings, "Settings"), 0, Qt.AlignHCenter)
-
         self.activity_grp = [
             self.btn_explorer, self.btn_search, self.btn_source,
             self.btn_debug, self.btn_extensions, self.btn_settings,
@@ -644,41 +891,47 @@ class NexaResourceIDE(QMainWindow):
         # ── Main splitter ───────────────────────────────────────────
         self.main_splitter = QSplitter(Qt.Horizontal)
         self.main_splitter.setObjectName("main_splitter")
-        self.main_splitter.setHandleWidth(4)
+        self.main_splitter.setHandleWidth(5)
         self.main_splitter.setChildrenCollapsible(False)
 
         # ── Sidebar ─────────────────────────────────────────────────
         self.sidebar = QFrame()
         self.sidebar.setObjectName("sidebar")
-        self.sidebar.setMinimumWidth(220)
-        self.sidebar.setMaximumWidth(500)
+        self.sidebar.setMinimumWidth(260)
+        self.sidebar.setMaximumWidth(520)
         sidebar_layout = QVBoxLayout(self.sidebar)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(0)
 
         self.sidebar_header = QFrame()
-        self.sidebar_header.setFixedHeight(46)
+        self.sidebar_header.setFixedHeight(48)
         header_layout = QHBoxLayout(self.sidebar_header)
-        header_layout.setContentsMargins(16, 0, 10, 0)
+        header_layout.setContentsMargins(14, 0, 8, 0)
         header_layout.setSpacing(8)
-
         self.sidebar_title = QLabel("EXPLORER")
         self.sidebar_title.setObjectName("panel_title")
         header_layout.addWidget(self.sidebar_title)
         header_layout.addStretch()
-
         self.sidebar_status = StatusIndicator()
         header_layout.addWidget(self.sidebar_status)
-
         close_sidebar_btn = QPushButton("✕")
         close_sidebar_btn.setObjectName("icon_button")
-        close_sidebar_btn.setFixedSize(20, 20)
+        close_sidebar_btn.setFixedSize(22, 22)
         close_sidebar_btn.setCursor(Qt.PointingHandCursor)
-        close_sidebar_btn.setToolTip("Hide sidebar")
+        close_sidebar_btn.setToolTip("Hide sidebar (Ctrl+B)")
         close_sidebar_btn.clicked.connect(self.toggle_sidebar)
         header_layout.addWidget(close_sidebar_btn)
-
         sidebar_layout.addWidget(self.sidebar_header)
+
+        # Binary chip under header
+        self.file_chip = QLabel("No binary loaded")
+        self.file_chip.setObjectName("file_chip")
+        self.file_chip.setContentsMargins(10, 4, 10, 4)
+        self.file_chip.setToolTip("Currently loaded binary")
+        sidebar_layout.addWidget(self.file_chip)
+        chip_pad = QWidget()
+        chip_pad.setFixedHeight(6)
+        sidebar_layout.addWidget(chip_pad)
 
         self.sidebar_stack = QStackedWidget()
 
@@ -688,214 +941,168 @@ class NexaResourceIDE(QMainWindow):
         exp_layout.setContentsMargins(0, 0, 0, 0)
         exp_layout.setSpacing(0)
 
-        exp_layout.addWidget(section_header("Resource pools", lambda: self.toggle_section("pools")))
-        self.pool_hint = QLabel("No pools loaded. Open a binary to scan.")
+        # Sidebar search (always visible in explorer)
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(12, 4, 12, 8)
+        search_row.setSpacing(6)
+        self.sidebar_search = QLineEdit()
+        self.sidebar_search.setObjectName("sidebar_search")
+        self.sidebar_search.setPlaceholderText("Filter resources…  ( / )")
+        self.sidebar_search.textChanged.connect(self.search_resources)
+        search_row.addWidget(self.sidebar_search)
+        exp_layout.addLayout(search_row)
+
+        _pool_hdr = make_section_header("Resource pools", "0")
+        exp_layout.addWidget(_pool_hdr)
+        self.pool_count_badge = _pool_hdr.count_badge
+        self.pool_hint = QLabel("Open a binary to scan its Qt resource pools.")
+        self.pool_hint.setVisible(False)
+        self.pool_hint.setWordWrap(True)
         self.pool_hint.setContentsMargins(16, 6, 16, 6)
-        self.pool_hint.setStyleSheet(
-            f"color: {COLOR_TEXT_MUTED}; font-size: 11px; background: transparent;"
-        )
+        self.pool_hint.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px; background: transparent;")
         exp_layout.addWidget(self.pool_hint)
         self.pool_list = QListWidget()
         self.pool_list.setObjectName("pool_list")
-        self.pool_list.setFixedHeight(96)
+        self.pool_list.setMinimumHeight(72)
+        self.pool_list.setMaximumHeight(180)
         self.pool_list.currentRowChanged.connect(self.on_pool_selected)
-
-        # Style the pool list
-        self.pool_list.setStyleSheet(f"""
-            QListWidget#pool_list {{
-                background: transparent;
-                border: none;
-                color: {ui.TEXT};
-                font-size: 12px;
-                outline: none;
-            }}
-            QListWidget#pool_list::item {{
-                padding: 6px 10px;
-                border-radius: 4px;
-                border-left: 2px solid transparent;
-            }}
-            QListWidget#pool_list::item:hover {{
-                background: {ui.W_SOFT};
-            }}
-            QListWidget#pool_list::item:selected {{
-                background: {ui.A_SOFT};
-                color: {ui.TEXT};
-                border-left: 2px solid {ui.ACCENT};
-            }}
-        """)
-
+        self.pool_list.setVisible(False)
         exp_layout.addWidget(self.pool_list)
 
-        # Empty state for pool list
-        self.pool_empty_state = QLabel("No Qt resource pools found\n\nOpen a binary and scan to discover pools.")
-        self.pool_empty_state.setObjectName("pool_empty")
-        self.pool_empty_state.setAlignment(Qt.AlignCenter)
-        self.pool_empty_state.setVisible(False)
-        self.pool_empty_state.setFixedHeight(80)
-        self.pool_empty_state.setStyleSheet(
-            f"color: {COLOR_TEXT_MUTED}; "
-            f"font-size: 12px; line-height: 1.5; "
-            f"background: transparent;"
+        self.pool_empty_state = EmptyState(
+            "▦", "No pools yet",
+            "Open a .exe / .dll and press Analyze (F5) to discover its Qt resource pools.",
+            "Open binary", self.open_file,
         )
         exp_layout.addWidget(self.pool_empty_state)
 
-        exp_layout.addWidget(section_header("Resource tree", lambda: self.toggle_section("tree")))
-        self.tree_hint = QLabel("Open a binary to list its Qt resource pools.")
+        _tree_hdr = make_section_header("Resource tree", "0")
+        exp_layout.addWidget(_tree_hdr)
+        self.tree_count_badge = _tree_hdr.count_badge
+        self.tree_hint = QLabel("Select a pool to browse its files. Double-click a file to open it.")
+        self.tree_hint.setVisible(False)
         self.tree_hint.setWordWrap(True)
-        self.tree_hint.setContentsMargins(16, 8, 16, 0)
-        self.tree_hint.setStyleSheet(
-            f"color: {COLOR_TEXT_MUTED}; font-size: 11px; background: transparent;"
-        )
+        self.tree_hint.setContentsMargins(16, 6, 16, 6)
+        self.tree_hint.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px; background: transparent;")
         exp_layout.addWidget(self.tree_hint)
 
-        # Empty state for resource tree
-        self.tree_empty_state = QLabel("No resources loaded\n\nOpen a binary and analyze to view Qt resource pools.")
-        self.tree_empty_state.setObjectName("tree_empty")
-        self.tree_empty_state.setAlignment(Qt.AlignCenter)
-        self.tree_empty_state.setVisible(False)
-        self.tree_empty_state.setStyleSheet(
-            f"color: {COLOR_TEXT_MUTED}; "
-            f"padding: 32px; font-size: 13px; line-height: 1.6; "
-            f"background: transparent;"
+        self.tree_empty_state = EmptyState(
+            "▤", "Nothing to show",
+            "The resource tree appears here after a successful scan.",
         )
         exp_layout.addWidget(self.tree_empty_state)
 
         self.resource_tree = QTreeWidget()
         self.resource_tree.setObjectName("resource_tree")
-        self.resource_tree.setHeaderHidden(True)
-        self.resource_tree.setIndentation(16)
+        self.resource_tree.setHeaderLabels(["Name", "Size"])
+        self.resource_tree.setColumnWidth(0, 190)
+        self.resource_tree.setIndentation(14)
+        self.resource_tree.setUniformRowHeights(True)
         self.resource_tree.itemSelectionChanged.connect(self.on_resource_selected)
+        self.resource_tree.itemDoubleClicked.connect(lambda item, col: self.open_resource_in_editor(item.data(0, Qt.UserRole)) if item.data(0, Qt.UserRole) else None)
         self.resource_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.resource_tree.customContextMenuRequested.connect(self.on_resource_context_menu)
-
-        # Style the resource tree
-        self.resource_tree.setStyleSheet(f"""
-            QTreeWidget#resource_tree {{
-                background: transparent;
-                border: none;
-                color: {ui.TEXT};
-                font-size: 12px;
-                outline: none;
-                show-decoration-selected: 1;
-            }}
-            QTreeWidget#resource_tree::item {{
-                padding: 5px 8px;
-                border-radius: 4px;
-                border-left: 2px solid transparent;
-            }}
-            QTreeWidget#resource_tree::item:hover {{
-                background: {ui.W_SOFT};
-            }}
-            QTreeWidget#resource_tree::item:selected {{
-                background: {ui.A_SOFT};
-                color: {ui.TEXT};
-                border-left: 2px solid {ui.ACCENT};
-            }}
-            QTreeWidget#resource_tree::branch {{
-                background: transparent;
-                image: none;
-            }}
-            QTreeWidget#resource_tree::branch:has-children:!has-siblings:closed,
-            QTreeWidget#resource_tree::branch:has-children:has-siblings:closed {{
-                image: none;
-            }}
-            QTreeWidget#resource_tree::branch:has-children:!has-siblings:open,
-            QTreeWidget#resource_tree::branch:has-children:has-siblings:open {{
-                image: none;
-            }}
-        """)
-
+        self.resource_tree.setVisible(False)
         exp_layout.addWidget(self.resource_tree, 1)
 
-        exp_layout.addWidget(section_header("Outline", lambda: self.toggle_section("outline")))
+        exp_layout.addWidget(make_section_header("Outline", None))
         self.outline_tree = QTreeWidget()
-        self.outline_tree.setFixedHeight(128)
+        self.outline_tree.setObjectName("outline_tree")
+        self.outline_tree.setFixedHeight(110)
         self.outline_tree.setHeaderHidden(True)
-        no_outline = QTreeWidgetItem(["No outline available"])
+        no_outline = QTreeWidgetItem(["No outline — open a binary to see the type breakdown"])
         no_outline.setForeground(0, QBrush(QColor(COLOR_TEXT_MUTED)))
         self.outline_tree.addTopLevelItem(no_outline)
         exp_layout.addWidget(self.outline_tree)
+
+        # Sidebar footer stats
+        self.sidebar_footer = QLabel("Ready — no binary loaded")
+        self.sidebar_footer.setObjectName("status_text")
+        self.sidebar_footer.setContentsMargins(14, 6, 14, 8)
+        self.sidebar_footer.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 10px; border-top: 1px solid {ui.BORDER_SOFT};")
+        exp_layout.addWidget(self.sidebar_footer)
 
         self.sidebar_stack.addWidget(self.explorer_page)
 
         # --- Search page ---
         self.search_page = QWidget()
         search_layout = QVBoxLayout(self.search_page)
-        search_layout.setContentsMargins(14, 12, 14, 12)
+        search_layout.setContentsMargins(12, 10, 12, 12)
         search_layout.setSpacing(10)
-
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Filter resources…")
+        self.search_input.setObjectName("sidebar_search")
+        self.search_input.setPlaceholderText("Filter by name or path…")
         self.search_input.textChanged.connect(self.search_resources)
         search_layout.addWidget(self.search_input)
-
         self.search_results = QListWidget()
-        search_layout.addWidget(self.search_results)
+        self.search_results.itemDoubleClicked.connect(self._open_search_result)
+        search_layout.addWidget(self.search_results, 1)
+        self.search_hint = QLabel("Type to filter across all pools. Double-click a result to open it.")
+        self.search_hint.setWordWrap(True)
+        self.search_hint.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px;")
+        search_layout.addWidget(self.search_hint)
         self.sidebar_stack.addWidget(self.search_page)
 
-        # --- Source control page ---
+        # --- Pools overview page ---
         self.source_page = QWidget()
         source_layout = QVBoxLayout(self.source_page)
-        source_layout.setContentsMargins(14, 12, 14, 12)
+        source_layout.setContentsMargins(12, 10, 12, 12)
         source_layout.setSpacing(10)
-
-        source_label = QLabel("SOURCE CONTROL")
-        source_label.setObjectName("section_title")
-        source_layout.addWidget(source_label)
-
+        source_layout.addWidget(make_section_header("Pool overview"))
         self.source_changes = QTreeWidget()
-        self.source_changes.setHeaderLabels(["File", "Status"])
-        source_layout.addWidget(self.source_changes)
+        self.source_changes.setHeaderLabels(["Pool", "Files", "Size"])
+        self.source_changes.setColumnWidth(0, 110)
+        source_layout.addWidget(self.source_changes, 1)
+        self.pool_overview_hint = QLabel("Per-pool file counts and total payload size appear here after a scan.")
+        self.pool_overview_hint.setWordWrap(True)
+        self.pool_overview_hint.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px;")
+        source_layout.addWidget(self.pool_overview_hint)
         self.sidebar_stack.addWidget(self.source_page)
 
         # --- Run & debug page ---
         self.debug_page = QWidget()
         debug_layout = QVBoxLayout(self.debug_page)
-        debug_layout.setContentsMargins(14, 12, 14, 12)
+        debug_layout.setContentsMargins(12, 10, 12, 12)
         debug_layout.setSpacing(10)
-
-        debug_label = QLabel("RUN & DEBUG CONFIGURATIONS")
-        debug_label.setObjectName("section_title")
-        debug_layout.addWidget(debug_label)
-
+        debug_layout.addWidget(make_section_header("Run & debug"))
         self.debug_configs = QListWidget()
         self.debug_configs.addItems(["Attach to Process", "Launch Binary", "Debug QML"])
         debug_layout.addWidget(self.debug_configs)
-
         debug_btns = QHBoxLayout()
         debug_btns.setSpacing(8)
         btn_run = QPushButton("▶  Run")
         btn_run.setObjectName("primary_button")
+        btn_run.clicked.connect(lambda: self.log("Run requested — launch the binary externally, then attach."))
         btn_debug = QPushButton("⬤  Debug")
-        btn_debug.setStyleSheet(
-            f"QPushButton {{ background: {COLOR_ERROR}; color: #1A0508; border: none;"
-            f" border-radius: {ui.RADIUS_SM}px; padding: 9px 16px; font-weight: 700; }}"
-            f"QPushButton:hover {{ background: #FF8A9C; }}"
-        )
+        btn_debug.setObjectName("danger_button")
+        btn_debug.clicked.connect(lambda: self.log("Debug console is live — type 'help' below."))
         debug_btns.addWidget(btn_run)
         debug_btns.addWidget(btn_debug)
         debug_layout.addLayout(debug_btns)
+        _tip = QLabel("Tip: use the DEBUG CONSOLE tab in the bottom panel for pool/resource commands.")
+        _tip.setWordWrap(True)
+        _tip.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px;")
+        debug_layout.addWidget(_tip)
         debug_layout.addStretch()
         self.sidebar_stack.addWidget(self.debug_page)
 
-        # --- Extensions page ---
+        # --- Tools page ---
         self.extensions_page = QWidget()
         ext_layout = QVBoxLayout(self.extensions_page)
-        ext_layout.setContentsMargins(14, 12, 14, 12)
+        ext_layout.setContentsMargins(12, 10, 12, 12)
         ext_layout.setSpacing(10)
-
-        ext_label = QLabel("INSTALLED EXTENSIONS")
-        ext_label.setObjectName("section_title")
-        ext_layout.addWidget(ext_label)
-
+        ext_layout.addWidget(make_section_header("Tools"))
         self.extensions_list = QListWidget()
-        self.extensions_list.addItems(
-            ["Qt Resource Scanner", "QML Formatter", "Binary Diff", "Hex Editor Pro"]
-        )
-        ext_layout.addWidget(self.extensions_list)
-
-        ext_btn = QPushButton("Browse marketplace")
+        self.extensions_list.addItems([
+            "Qt Resource Scanner — built in",
+            "QML Formatter — built in (Format action)",
+            "Binary Diff — coming soon",
+            "Hex Editor Pro — built in (Hex Inspector)",
+        ])
+        ext_layout.addWidget(self.extensions_list, 1)
+        ext_btn = QPushButton("Extract all resources…")
         ext_btn.setObjectName("ghost_button")
+        ext_btn.clicked.connect(self.extract_all)
         ext_layout.addWidget(ext_btn)
         self.sidebar_stack.addWidget(self.extensions_page)
 
@@ -908,36 +1115,34 @@ class NexaResourceIDE(QMainWindow):
         central_layout = QVBoxLayout(self.central_area)
         central_layout.setContentsMargins(0, 0, 0, 0)
         central_layout.setSpacing(0)
-
         self.main_splitter.addWidget(self.central_area)
 
         # Breadcrumb bar
         self.breadcrumb_bar = QFrame()
-        self.breadcrumb_bar.setFixedHeight(34)
-        self.breadcrumb_bar.setStyleSheet(
-            f"background: {COLOR_BG_SECONDARY}; border-bottom: 1px solid {ui.BORDER_SOFT};"
-        )
+        self.breadcrumb_bar.setObjectName("breadcrumb_bar")
+        self.breadcrumb_bar.setFixedHeight(36)
         breadcrumb_layout = QHBoxLayout(self.breadcrumb_bar)
-        breadcrumb_layout.setContentsMargins(14, 0, 12, 0)
+        breadcrumb_layout.setContentsMargins(12, 0, 10, 0)
         breadcrumb_layout.setSpacing(6)
-
         self.breadcrumb_icon = QLabel("◇")
-        self.breadcrumb_icon.setFixedWidth(16)
-        self.breadcrumb_icon.setStyleSheet(f"color: {COLOR_ACCENT}; font-size: 12px;")
+        self.breadcrumb_icon.setFixedWidth(18)
+        self.breadcrumb_icon.setStyleSheet(f"color: {COLOR_ACCENT}; font-size: 13px;")
         breadcrumb_layout.addWidget(self.breadcrumb_icon)
-
         self.breadcrumb_label = QLabel("Welcome")
         self.breadcrumb_label.setStyleSheet(f"color: {COLOR_TEXT_SECONDARY}; font-size: 12px;")
         breadcrumb_layout.addWidget(self.breadcrumb_label)
         breadcrumb_layout.addStretch()
-
+        self.breadcrumb_badge = QLabel("")
+        self.breadcrumb_badge.setObjectName("badge")
+        self.breadcrumb_badge.setVisible(False)
+        breadcrumb_layout.addWidget(self.breadcrumb_badge)
         refresh_btn = QPushButton("↻")
         refresh_btn.setObjectName("icon_button")
-        refresh_btn.setFixedSize(22, 22)
+        refresh_btn.setFixedSize(24, 24)
         refresh_btn.setCursor(Qt.PointingHandCursor)
         refresh_btn.setToolTip("Reload view")
+        refresh_btn.clicked.connect(lambda: self.log("View reloaded."))
         breadcrumb_layout.addWidget(refresh_btn)
-
         central_layout.addWidget(self.breadcrumb_bar)
 
         # Workspace tabs
@@ -949,9 +1154,7 @@ class NexaResourceIDE(QMainWindow):
         self.workspace_tabs.tabCloseRequested.connect(self.close_workspace_tab)
         self.workspace_tabs.currentChanged.connect(self.on_tab_changed)
 
-        central_layout.addWidget(self.workspace_tabs, 1)
-
-        # Bottom panel with collapse/expand functionality
+        # Bottom panel
         self.bottom_panel = QTabWidget()
         self.bottom_panel.setObjectName("bottom_tabs")
         self.bottom_panel.setDocumentMode(True)
@@ -971,9 +1174,9 @@ class NexaResourceIDE(QMainWindow):
         self.term_output.setReadOnly(True)
         self.term_output.setFont(QFont(FONT_CODE, 10))
         self.term_input = QLineEdit()
-        self.term_input.setPlaceholderText("nexaresource> ")
+        self.term_input.setPlaceholderText("nexaresource>  — try: help, pools, resources, clear")
         self.term_input.returnPressed.connect(self.run_terminal_cmd)
-        term_layout.addWidget(self.term_output)
+        term_layout.addWidget(self.term_output, 1)
         term_layout.addWidget(self.term_input)
         self.bottom_panel.addTab(self.terminal, "TERMINAL")
 
@@ -981,17 +1184,14 @@ class NexaResourceIDE(QMainWindow):
         dc_layout = QVBoxLayout(self.debug_console)
         dc_layout.setContentsMargins(0, 0, 0, 0)
         dc_layout.setSpacing(0)
-
         self.debug_output = QTextEdit()
         self.debug_output.setObjectName("debug_output")
         self.debug_output.setReadOnly(True)
         self.debug_output.setFont(QFont(FONT_CODE, 10))
-
         self.debug_input = QLineEdit()
-        self.debug_input.setPlaceholderText("Debug Console> ")
+        self.debug_input.setPlaceholderText("Debug Console>  — try: help, pools, resources, clear")
         self.debug_input.returnPressed.connect(self.run_debug_cmd)
-
-        dc_layout.addWidget(self.debug_output)
+        dc_layout.addWidget(self.debug_output, 1)
         dc_layout.addWidget(self.debug_input)
         self.bottom_panel.addTab(self.debug_console, "DEBUG CONSOLE")
 
@@ -999,41 +1199,40 @@ class NexaResourceIDE(QMainWindow):
         self.problems_list.setHeaderLabels(["File", "Description", "Line"])
         self.bottom_panel.addTab(self.problems_list, "PROBLEMS (0)")
 
-        # Bottom panel container with header for collapse button
         self.bottom_container = QWidget()
         bottom_container_layout = QVBoxLayout(self.bottom_container)
         bottom_container_layout.setContentsMargins(0, 0, 0, 0)
         bottom_container_layout.setSpacing(0)
-
-        # Bottom panel header with collapse button
         self.bottom_header = QFrame()
-        self.bottom_header.setFixedHeight(28)
+        self.bottom_header.setFixedHeight(30)
         self.bottom_header.setObjectName("bottom_header")
         bh_layout = QHBoxLayout(self.bottom_header)
-        bh_layout.setContentsMargins(8, 0, 8, 0)
+        bh_layout.setContentsMargins(10, 0, 8, 0)
         bh_layout.setSpacing(8)
-
-        self.bottom_title = QLabel("BOTTOM PANEL")
+        self.bottom_title = QLabel("PANEL")
         self.bottom_title.setObjectName("panel_title")
         bh_layout.addWidget(self.bottom_title)
         bh_layout.addStretch()
-
+        clear_btn = QPushButton("Clear")
+        clear_btn.setObjectName("icon_button")
+        clear_btn.setCursor(Qt.PointingHandCursor)
+        clear_btn.setToolTip("Clear output")
+        clear_btn.clicked.connect(lambda: self.output_log.clear())
+        bh_layout.addWidget(clear_btn)
         self.bottom_collapse_btn = QPushButton("▲")
         self.bottom_collapse_btn.setObjectName("icon_button")
-        self.bottom_collapse_btn.setFixedSize(20, 20)
+        self.bottom_collapse_btn.setFixedSize(22, 22)
         self.bottom_collapse_btn.setCursor(Qt.PointingHandCursor)
         self.bottom_collapse_btn.setToolTip("Collapse bottom panel")
         self.bottom_collapse_btn.clicked.connect(self.toggle_bottom_panel)
         bh_layout.addWidget(self.bottom_collapse_btn)
-
         close_bottom_btn = QPushButton("✕")
         close_bottom_btn.setObjectName("icon_button")
-        close_bottom_btn.setFixedSize(20, 20)
+        close_bottom_btn.setFixedSize(22, 22)
         close_bottom_btn.setCursor(Qt.PointingHandCursor)
         close_bottom_btn.setToolTip("Hide bottom panel")
         close_bottom_btn.clicked.connect(lambda: self.bottom_container.setVisible(False))
         bh_layout.addWidget(close_bottom_btn)
-
         bottom_container_layout.addWidget(self.bottom_header)
         bottom_container_layout.addWidget(self.bottom_panel, 1)
 
@@ -1044,110 +1243,117 @@ class NexaResourceIDE(QMainWindow):
         central_layout.addWidget(self.inner_splitter, 1)
 
         self.init_feature_tabs()
+        # Global shortcuts
+        from PySide6.QtGui import QShortcut as _QS
+        _QS(QKeySequence("Ctrl+`"), self, activated=self.toggle_bottom_panel)
+        _QS(QKeySequence("/"), self, activated=lambda: (self.btn_search.setChecked(True), self.sidebar_title.setText("SEARCH"), self.sidebar_stack.setCurrentIndex(1), self.search_input.setFocus()))
 
-        # ── Inspector ───────────────────────────────────────────────
+        # ── Inspector (right) ───────────────────────────────────────
         self.right_sidebar = QFrame()
         self.right_sidebar.setObjectName("right_sidebar")
-        self.right_sidebar.setMinimumWidth(220)
-        self.right_sidebar.setMaximumWidth(500)
+        self.right_sidebar.setMinimumWidth(260)
+        self.right_sidebar.setMaximumWidth(520)
         right_layout = QVBoxLayout(self.right_sidebar)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(0)
 
         right_header = QFrame()
-        right_header.setFixedHeight(46)
+        right_header.setFixedHeight(48)
         rh_layout = QHBoxLayout(right_header)
-        rh_layout.setContentsMargins(16, 0, 10, 0)
+        rh_layout.setContentsMargins(14, 0, 8, 0)
         rh_layout.setSpacing(8)
         rh_label = QLabel("INSPECTOR")
         rh_label.setObjectName("panel_title")
         rh_layout.addWidget(rh_label)
         rh_layout.addStretch()
-
         close_right_btn = QPushButton("✕")
         close_right_btn.setObjectName("icon_button")
-        close_right_btn.setFixedSize(20, 20)
+        close_right_btn.setFixedSize(22, 22)
         close_right_btn.setCursor(Qt.PointingHandCursor)
         close_right_btn.setToolTip("Hide inspector")
         close_right_btn.clicked.connect(self.toggle_right_sidebar)
         rh_layout.addWidget(close_right_btn)
         right_layout.addWidget(right_header)
 
+        # File card (top of inspector)
+        self.file_card = QFrame()
+        self.file_card.setObjectName("file_card")
+        self.file_card.setContentsMargins(0, 0, 0, 0)
+        fc_layout = QHBoxLayout(self.file_card)
+        fc_layout.setContentsMargins(12, 10, 12, 10)
+        fc_layout.setSpacing(12)
+        self.file_card_icon = QLabel("▤")
+        self.file_card_icon.setFixedSize(44, 44)
+        self.file_card_icon.setAlignment(Qt.AlignCenter)
+        self.file_card_icon.setStyleSheet(
+            f"background: {ui.A_SOFT}; color: {COLOR_ACCENT}; border-radius: 9px; font-size: 18px;"
+        )
+        fc_layout.addWidget(self.file_card_icon)
+        fc_text = QVBoxLayout()
+        fc_text.setSpacing(2)
+        fc_text.setContentsMargins(0, 0, 0, 0)
+        self.file_card_name = QLabel("No resource selected")
+        self.file_card_name.setObjectName("file_card_name")
+        self.file_card_name.setWordWrap(True)
+        fc_text.addWidget(self.file_card_name)
+        self.file_card_path = QLabel("Select a file in the tree to inspect it")
+        self.file_card_path.setObjectName("file_card_path")
+        self.file_card_path.setWordWrap(True)
+        fc_text.addWidget(self.file_card_path)
+        fc_layout.addLayout(fc_text, 1)
+        right_layout.addWidget(self.file_card)
+        card_pad = QWidget()
+        card_pad.setFixedHeight(8)
+        right_layout.addWidget(card_pad)
+
+        # Inspector actions
+        insp_actions = QHBoxLayout()
+        insp_actions.setContentsMargins(12, 0, 12, 8)
+        insp_actions.setSpacing(6)
+        self.btn_insp_open = QPushButton("Open")
+        self.btn_insp_open.setObjectName("primary_button")
+        self.btn_insp_open.setCursor(Qt.PointingHandCursor)
+        self.btn_insp_open.clicked.connect(lambda: self.open_resource_in_editor(self.selected_file) if self.selected_file else None)
+        insp_actions.addWidget(self.btn_insp_open)
+        self.btn_insp_extract = QPushButton("Extract")
+        self.btn_insp_extract.setObjectName("ghost_button")
+        self.btn_insp_extract.setCursor(Qt.PointingHandCursor)
+        self.btn_insp_extract.clicked.connect(self._extract_selected_from_inspector)
+        insp_actions.addWidget(self.btn_insp_extract)
+        self.btn_insp_copy = QPushButton("Copy path")
+        self.btn_insp_copy.setObjectName("ghost_button")
+        self.btn_insp_copy.setCursor(Qt.PointingHandCursor)
+        self.btn_insp_copy.clicked.connect(lambda: QApplication.clipboard().setText(self.selected_file.get("path", "") if self.selected_file else ""))
+        insp_actions.addWidget(self.btn_insp_copy)
+        right_layout.addLayout(insp_actions)
+
         self.prop_tab = QWidget()
         prop_layout = QVBoxLayout(self.prop_tab)
         prop_layout.setContentsMargins(0, 0, 0, 0)
         prop_layout.setSpacing(0)
-        prop_layout.addWidget(section_header("Properties"))
-
+        prop_layout.addWidget(make_section_header("Properties"))
         self.prop_tree = QTreeWidget()
         self.prop_tree.setObjectName("prop_tree")
         self.prop_tree.setHeaderLabels(["Property", "Value"])
-        self.prop_tree.setColumnWidth(0, 128)
-        self.prop_tree.setIndentation(12)
+        self.prop_tree.setColumnWidth(0, 120)
+        self.prop_tree.setIndentation(10)
         self.prop_tree.setAlternatingRowColors(True)
-        prop_layout.addWidget(self.prop_tree)
-
-        # Empty state for inspector
-        self.inspector_empty_state = QLabel("No resource selected\n\nSelect a resource from the tree to view its properties.")
-        self.inspector_empty_state.setObjectName("inspector_empty")
-        self.inspector_empty_state.setAlignment(Qt.AlignCenter)
-        self.inspector_empty_state.setVisible(True)
-        self.inspector_empty_state.setWordWrap(True)
-        self.inspector_empty_state.setContentsMargins(24, 24, 24, 24)
-        self.inspector_empty_state.setStyleSheet(
-            f"color: {COLOR_TEXT_MUTED}; "
-            f"padding: 24px; font-size: 12px; "
-            f"background: transparent;"
-        )
-        prop_layout.addWidget(self.inspector_empty_state)
-
-        # Hide tree when showing empty state
         self.prop_tree.itemSelectionChanged.connect(self.on_prop_selection_changed)
+        self.prop_tree.setVisible(False)
+        prop_layout.addWidget(self.prop_tree, 1)
 
-        # Style the property tree for better readability
-        self.prop_tree.setStyleSheet(f"""
-            QTreeWidget#prop_tree {{
-                background: transparent;
-                alternate-background-color: {ui.BG3};
-                border: none;
-                color: {ui.TEXT};
-                font-size: 12px;
-                outline: none;
-            }}
-            QTreeWidget#prop_tree::item {{
-                padding: 6px 8px;
-                border-radius: 4px;
-                border-left: 2px solid transparent;
-            }}
-            QTreeWidget#prop_tree::item:hover {{
-                background: {ui.W_SOFT};
-            }}
-            QTreeWidget#prop_tree::item:selected {{
-                background: {ui.A_SOFT};
-                color: {ui.TEXT};
-                border-left: 2px solid {ui.ACCENT};
-            }}
-            QTreeWidget#prop_tree::branch {{ background: transparent; }}
-            QHeaderView::section {{
-                background: {ui.BG2};
-                color: {ui.TEXT3};
-                border: none;
-                border-bottom: 1px solid {ui.BORDER};
-                padding: 6px 8px;
-                font-size: 10px;
-                font-weight: 700;
-            }}
-        """)
-
+        self.inspector_empty_state = EmptyState(
+            "◈", "No resource selected",
+            "Select a resource from the tree to view its properties, hex preview and actions.",
+        )
+        prop_layout.addWidget(self.inspector_empty_state, 1)
         right_layout.addWidget(self.prop_tab, 3)
 
-        # Hex well
         hex_panel = QWidget()
         hex_layout = QVBoxLayout(hex_panel)
         hex_layout.setContentsMargins(0, 0, 0, 0)
         hex_layout.setSpacing(0)
-        hex_layout.addWidget(section_header("Hex preview"))
-
+        hex_layout.addWidget(make_section_header("Hex preview"))
         self.inspector_hex = QTextEdit()
         self.inspector_hex.setObjectName("inspector_hex")
         self.inspector_hex.setReadOnly(True)
@@ -1159,10 +1365,10 @@ class NexaResourceIDE(QMainWindow):
         self.hex_info_label = QLabel("No resource selected for hex view")
         self.hex_info_label.setObjectName("status_text")
         self.hex_info_label.setStyleSheet(
-            f"color: {COLOR_TEXT_MUTED}; padding: 4px 12px; font-size: 10px;"
+            f"color: {COLOR_TEXT_MUTED}; padding: 5px 12px; font-size: 10px;"
             f" border-top: 1px solid {ui.BORDER_SOFT};"
         )
-        self.hex_info_label.setFixedHeight(24)
+        self.hex_info_label.setFixedHeight(26)
         right_layout.addWidget(self.hex_info_label)
 
         self.main_splitter.addWidget(self.right_sidebar)
@@ -1173,30 +1379,67 @@ class NexaResourceIDE(QMainWindow):
         self.main_layout.addWidget(self.activity_bar)
         self.main_layout.addWidget(self.main_splitter, 1)
 
-        # ── Menu, toolbar, status ───────────────────────────────────
         self.init_menu_bar()
         self.init_toolbar()
 
         self.status_bar = QStatusBar()
         self.status_bar.setSizeGripEnabled(False)
         self.setStatusBar(self.status_bar)
-
-        pill = QLabel("●  READY")
-        pill.setObjectName("status_pill")
-        pill.setContentsMargins(8, 0, 8, 0)
-        self.status_bar.addPermanentWidget(pill)
-
+        self.status_msg = QLabel("Ready")
+        self.status_msg.setObjectName("status_text")
+        self.status_bar.addWidget(self.status_msg, 1)
+        self.status_counts = QLabel("0 pools · 0 files")
+        self.status_counts.setObjectName("status_text")
+        self.status_bar.addPermanentWidget(self.status_counts)
+        self.status_file = QLabel("—")
+        self.status_file.setObjectName("status_text")
+        self.status_bar.addPermanentWidget(self.status_file)
         encoding = QLabel("UTF-8")
         encoding.setObjectName("status_text")
-        encoding.setContentsMargins(10, 0, 10, 0)
         self.status_bar.addPermanentWidget(encoding)
-
         version = QLabel(f"v{APP_VERSION}")
         version.setObjectName("status_text")
-        version.setContentsMargins(4, 0, 10, 0)
         self.status_bar.addPermanentWidget(version)
-
+        self.status_pill = QLabel("●  READY")
+        self.status_pill.setObjectName("status_pill")
+        self.status_bar.addPermanentWidget(self.status_pill)
         self.status_bar.showMessage("Ready")
+
+    def _open_search_result(self, item):
+        f = item.data(Qt.UserRole)
+        if f:
+            # Jump to its pool + select in tree
+            for i, pool in enumerate(self.pools):
+                if f in pool.get("files", []):
+                    self.pool_list.setCurrentRow(i)
+                    break
+            self.on_resource_selected()
+            self.open_resource_in_editor(f)
+
+    def _extract_selected_from_inspector(self):
+        if not self.selected_file:
+            return
+        # Reuse extract_selected with a fake item lookup
+        for item in self._iter_tree_items(self.resource_tree):
+            if item.data(0, Qt.UserRole) is self.selected_file:
+                self.extract_selected(item)
+                return
+        # Fallback: direct save
+        path, _ = QFileDialog.getSaveFileName(self, "Extract Resource", self.selected_file.get("name", "file.bin"))
+        if path:
+            raw = read_file(self.data, self.selected_file)
+            if raw:
+                with open(path, "wb") as out:
+                    out.write(raw)
+                self.log(f"Extracted {self.selected_file.get('name')} to {path}")
+
+    def _iter_tree_items(self, tree):
+        stack = [tree.topLevelItem(i) for i in range(tree.topLevelItemCount())]
+        while stack:
+            item = stack.pop()
+            yield item
+            stack.extend([item.child(i) for i in range(item.childCount())])
+
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1205,8 +1448,8 @@ class NexaResourceIDE(QMainWindow):
             self._layout_initialized = True
 
             # Default sizes
-            self.default_main_sizes = [280, 850, 320]
-            self.default_inner_sizes = [750, 250]
+            self.default_main_sizes = [300, 900, 320]
+            self.default_inner_sizes = [700, 220]
 
             # Load persistent splitter sizes
             main_sizes = self.settings.value("main_splitter_sizes")
@@ -1240,18 +1483,8 @@ class NexaResourceIDE(QMainWindow):
                 self.bottom_collapse_btn.setToolTip("Expand bottom panel")
                 self.bottom_panel.setVisible(False)
 
-            # Restore sidebar collapsed sections
-            collapsed_sections = self.settings.value("collapsed_sections", [])
-            if isinstance(collapsed_sections, list):
-                for section in collapsed_sections:
-                    if section == "pools":
-                        self.pool_list.setVisible(False)
-                        self.pool_empty_state.setVisible(False)
-                    elif section == "tree":
-                        self.resource_tree.setVisible(False)
-                        self.tree_empty_state.setVisible(False)
-                    elif section == "outline":
-                        self.outline_tree.setVisible(False)
+            # v3: sections are pinned open — clear any legacy collapsed state
+            self.settings.remove("collapsed_sections")
 
             # Restore right sidebar visibility
             right_sidebar_visible = self.settings.value("right_sidebar_visible", True, type=bool)
@@ -1267,15 +1500,8 @@ class NexaResourceIDE(QMainWindow):
         self.settings.setValue("inner_splitter_sizes", self.inner_splitter.sizes())
         self.settings.setValue("bottom_panel_collapsed", self._bottom_collapsed if hasattr(self, '_bottom_collapsed') else False)
 
-        # Save collapsed sections
-        collapsed_sections = []
-        if hasattr(self, 'pool_list') and not self.pool_list.isVisible():
-            collapsed_sections.append("pools")
-        if hasattr(self, 'resource_tree') and not self.resource_tree.isVisible():
-            collapsed_sections.append("tree")
-        if hasattr(self, 'outline_tree') and not self.outline_tree.isVisible():
-            collapsed_sections.append("outline")
-        self.settings.setValue("collapsed_sections", collapsed_sections)
+        # v3: no collapsible sections to persist
+        self.settings.remove("collapsed_sections")
 
         # Save sidebar visibility
         self.settings.setValue("sidebar_visible", self.sidebar.isVisible())
@@ -1284,20 +1510,13 @@ class NexaResourceIDE(QMainWindow):
         super().closeEvent(event)
 
     def toggle_section(self, section_name):
-        """Toggle a sidebar section visibility"""
-        if section_name == "pools":
-            visible = not self.pool_list.isVisible()
-            self.pool_list.setVisible(visible)
-            self.pool_empty_state.setVisible(visible and not self.pool_list.count())
-        elif section_name == "tree":
-            visible = not self.resource_tree.isVisible()
-            self.resource_tree.setVisible(visible)
-            self.tree_empty_state.setVisible(visible and self.resource_tree.topLevelItemCount() == 0)
-        elif section_name == "outline":
-            self.outline_tree.setVisible(not self.outline_tree.isVisible())
+        """Sections are always visible in v3; kept for API compatibility."""
+        self.log(f"Section '{section_name}' is pinned open in v3.")
 
     def toggle_right_sidebar(self):
         self.right_sidebar.setVisible(not self.right_sidebar.isVisible())
+        if hasattr(self, "btn_toggle_inspector"):
+            self.btn_toggle_inspector.setChecked(self.right_sidebar.isVisible())
 
     def toggle_bottom_panel(self):
         """Toggle bottom panel collapse/expand with animation"""
@@ -1312,6 +1531,8 @@ class NexaResourceIDE(QMainWindow):
             self.bottom_collapse_btn.setText("▼")
             self.bottom_collapse_btn.setToolTip("Expand bottom panel")
             self.bottom_panel.setVisible(False)
+            if hasattr(self, "btn_toggle_panel"):
+                self.btn_toggle_panel.setChecked(False)
         else:
             # Expand
             self._bottom_collapsed = False
@@ -1320,6 +1541,88 @@ class NexaResourceIDE(QMainWindow):
             self.bottom_collapse_btn.setText("▲")
             self.bottom_collapse_btn.setToolTip("Collapse bottom panel")
             self.bottom_panel.setVisible(True)
+            if hasattr(self, "btn_toggle_panel"):
+                self.btn_toggle_panel.setChecked(True)
+
+    def init_toolbar(self):
+        toolbar = QToolBar("Command")
+        toolbar.setObjectName("main_toolbar")
+        toolbar.setMovable(False)
+        toolbar.setFloatable(False)
+        toolbar.setIconSize(QSize(16, 16))
+        self.addToolBar(toolbar)
+        self.toolbar = toolbar
+
+        brand = QLabel("◆  NexaResource")
+        brand.setStyleSheet(
+            f"color: {COLOR_TEXT_PRIMARY}; font-family: '{FONT_HEADINGS}';"
+            f" font-size: 13px; font-weight: 700; padding-right: 10px; background: transparent;"
+        )
+        toolbar.addWidget(brand)
+        ver = QLabel(f"v{APP_VERSION}")
+        ver.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 10px; font-family: '{FONT_CODE}'; padding-right: 8px;")
+        toolbar.addWidget(ver)
+
+        open_btn = QPushButton("⤒  Open binary")
+        open_btn.setObjectName("primary_button")
+        open_btn.setCursor(Qt.PointingHandCursor)
+        open_btn.setToolTip("Open a Qt binary (.exe / .dll) — Ctrl+O")
+        open_btn.clicked.connect(self.open_file)
+        toolbar.addWidget(open_btn)
+
+        for label, slot, tip in (
+            ("Analyze", self.analyze_current_file, "Scan pools and resource entries (F5)"),
+            ("Patch", self.apply_patch, "Write resource edits back to the image"),
+            ("Save", lambda: self.save_qml_file(), "Save the active editor (Ctrl+S)"),
+        ):
+            btn = QPushButton(label)
+            btn.setObjectName("toolbar_button")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(tip)
+            btn.clicked.connect(slot)
+            toolbar.addWidget(btn)
+
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        spacer.setStyleSheet("background: transparent;")
+        toolbar.addWidget(spacer)
+
+        search_box = QLineEdit()
+        search_box.setObjectName("command_field")
+        search_box.setPlaceholderText("Search resources…  (Ctrl+F)")
+        search_box.setFixedWidth(300)
+        search_box.textChanged.connect(self.search_resources)
+        search_box.returnPressed.connect(self.show_search)
+        toolbar.addWidget(search_box)
+        self.toolbar_search = search_box
+
+        # Layout toggles (right side)
+        self.btn_toggle_sidebar = QPushButton("◧")
+        self.btn_toggle_sidebar.setObjectName("toolbar_button")
+        self.btn_toggle_sidebar.setCheckable(True)
+        self.btn_toggle_sidebar.setChecked(True)
+        self.btn_toggle_sidebar.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle_sidebar.setToolTip("Toggle sidebar (Ctrl+B)")
+        self.btn_toggle_sidebar.clicked.connect(self.toggle_sidebar)
+        toolbar.addWidget(self.btn_toggle_sidebar)
+
+        self.btn_toggle_inspector = QPushButton("◨")
+        self.btn_toggle_inspector.setObjectName("toolbar_button")
+        self.btn_toggle_inspector.setCheckable(True)
+        self.btn_toggle_inspector.setChecked(True)
+        self.btn_toggle_inspector.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle_inspector.setToolTip("Toggle inspector")
+        self.btn_toggle_inspector.clicked.connect(self.toggle_right_sidebar)
+        toolbar.addWidget(self.btn_toggle_inspector)
+
+        self.btn_toggle_panel = QPushButton("⬓")
+        self.btn_toggle_panel.setObjectName("toolbar_button")
+        self.btn_toggle_panel.setCheckable(True)
+        self.btn_toggle_panel.setChecked(True)
+        self.btn_toggle_panel.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle_panel.setToolTip("Toggle bottom panel (Ctrl+`)")
+        self.btn_toggle_panel.clicked.connect(self.toggle_bottom_panel)
+        toolbar.addWidget(self.btn_toggle_panel)
 
     def init_menu_bar(self):
         menubar = self.menuBar()
@@ -1330,13 +1633,17 @@ class NexaResourceIDE(QMainWindow):
         open_act.setShortcut("Ctrl+O")
         open_act.triggered.connect(self.open_file)
         file_menu.addAction(open_act)
-
         save_act = QAction("&Save Project...", self)
         save_act.setShortcut("Ctrl+S")
+        save_act.triggered.connect(lambda: self.save_qml_file())
         file_menu.addAction(save_act)
-
+        file_menu.addSeparator()
+        extract_act = QAction("Extract All Resources...", self)
+        extract_act.triggered.connect(self.extract_all)
+        file_menu.addAction(extract_act)
         file_menu.addSeparator()
         exit_act = QAction("E&xit", self)
+        exit_act.setShortcut("Ctrl+Q")
         exit_act.triggered.connect(self.close)
         file_menu.addAction(exit_act)
 
@@ -1345,12 +1652,30 @@ class NexaResourceIDE(QMainWindow):
         find_act.setShortcut("Ctrl+F")
         find_act.triggered.connect(self.show_search)
         edit_menu.addAction(find_act)
+        format_act = QAction("Format QML", self)
+        format_act.setShortcut("Ctrl+Shift+F")
+        format_act.triggered.connect(lambda: self.format_qml())
+        edit_menu.addAction(format_act)
+        edit_menu.addSeparator()
+        palette_act = QAction("&Command Palette…", self)
+        palette_act.setShortcut("Ctrl+K")
+        palette_act.setStatusTip("Quick access to every action")
+        palette_act.triggered.connect(self.show_command_palette)
+        edit_menu.addAction(palette_act)
 
         view_menu = menubar.addMenu("&View")
         toggle_sidebar = QAction("Toggle Sidebar", self)
         toggle_sidebar.setShortcut("Ctrl+B")
         toggle_sidebar.triggered.connect(self.toggle_sidebar)
         view_menu.addAction(toggle_sidebar)
+        toggle_panel = QAction("Toggle Bottom Panel", self)
+        toggle_panel.setShortcut("Ctrl+`")
+        toggle_panel.triggered.connect(self.toggle_bottom_panel)
+        view_menu.addAction(toggle_panel)
+        toggle_insp = QAction("Toggle Inspector", self)
+        toggle_insp.setShortcut("Ctrl+Shift+I")
+        toggle_insp.triggered.connect(self.toggle_right_sidebar)
+        view_menu.addAction(toggle_insp)
 
         tools_menu = menubar.addMenu("&Tools")
         analyze_act = QAction("Analyze Binary", self)
@@ -1367,18 +1692,14 @@ class NexaResourceIDE(QMainWindow):
         tile_horiz_act = QAction("Tile Horizontally", self)
         tile_horiz_act.triggered.connect(self.tile_windows_horizontally)
         window_menu.addAction(tile_horiz_act)
-
         tile_vert_act = QAction("Tile Vertically", self)
         tile_vert_act.triggered.connect(self.tile_windows_vertically)
         window_menu.addAction(tile_vert_act)
-
         cascade_act = QAction("Cascade", self)
         cascade_act.triggered.connect(self.cascade_windows)
         window_menu.addAction(cascade_act)
-
         window_menu.addSeparator()
-
-        close_all_act = QAction("Close All", self)
+        close_all_act = QAction("Close All Tabs", self)
         close_all_act.triggered.connect(self.close_all_tabs)
         window_menu.addAction(close_all_act)
 
@@ -1387,52 +1708,6 @@ class NexaResourceIDE(QMainWindow):
         about_act.triggered.connect(self.show_about)
         help_menu.addAction(about_act)
 
-    def init_toolbar(self):
-        toolbar = QToolBar("Command")
-        toolbar.setObjectName("main_toolbar")
-        toolbar.setMovable(False)
-        toolbar.setFloatable(False)
-        toolbar.setIconSize(QSize(16, 16))
-        self.addToolBar(toolbar)
-        self.toolbar = toolbar
-
-        brand = QLabel("Q-RAY")
-        brand.setStyleSheet(
-            f"color: {COLOR_TEXT_PRIMARY}; font-family: '{FONT_HEADINGS}';"
-            f" font-size: 13px; font-weight: 700; padding-right: 12px;"
-            f" letter-spacing: 1px; background: transparent;"
-        )
-        toolbar.addWidget(brand)
-
-        open_btn = QPushButton("⤒  Open binary")
-        open_btn.setObjectName("primary_button")
-        open_btn.setCursor(Qt.PointingHandCursor)
-        open_btn.clicked.connect(self.open_file)
-        toolbar.addWidget(open_btn)
-
-        for label, slot, tip in (
-            ("Analyze", self.analyze_current_file, "Scan pools and resource entries (F5)"),
-            ("Patch", self.apply_patch, "Write resource edits back to the image"),
-            ("Save", lambda: self.save_qml_file(), "Save the active editor (Ctrl+S)"),
-        ):
-            btn = QPushButton(label)
-            btn.setObjectName("ghost_button")
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip(tip)
-            btn.clicked.connect(slot)
-            toolbar.addWidget(btn)
-
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        spacer.setStyleSheet("background: transparent;")
-        toolbar.addWidget(spacer)
-
-        search_box = QLineEdit()
-        search_box.setObjectName("command_field")
-        search_box.setPlaceholderText("Search resources…")
-        search_box.setFixedWidth(280)
-        search_box.textChanged.connect(self.search_resources)
-        toolbar.addWidget(search_box)
 
     # ── Feature Tab Initializers ──
     def add_workspace_tab(self, widget, title, closable=True):
@@ -1470,7 +1745,7 @@ class NexaResourceIDE(QMainWindow):
         self.add_workspace_tab(self.inspector_tab, "Hex Inspector")
 
     def init_welcome_view(self):
-        """Compact landing: brand strip, three actions, shortcut rail."""
+        """v3 landing: hero + stats + workflow + actions + recent + shortcuts."""
         outer = QVBoxLayout(self.welcome_tab)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
@@ -1485,88 +1760,125 @@ class NexaResourceIDE(QMainWindow):
         scroll.setWidget(page)
 
         col = QVBoxLayout(page)
-        col.setContentsMargins(26, 22, 26, 22)
-        col.setSpacing(14)
+        col.setContentsMargins(28, 24, 28, 24)
+        col.setSpacing(16)
 
-        # ── Brand strip ─────────────────────────────────────────────
-        band = QFrame()
-        band.setObjectName("welcome_band")
-        band.setFixedHeight(112)
-        band.setStyleSheet(
-            f"QFrame#welcome_band {{ background: {COLOR_BG_ELEVATED};"
-            f" border: 1px solid {COLOR_BORDER}; border-radius: 8px; }}"
-        )
-        row = QHBoxLayout(band)
-        row.setContentsMargins(22, 16, 18, 16)
-        row.setSpacing(16)
+        # ── Hero ────────────────────────────────────────────────────
+        hero = HeroBand()
+        hero_row = QHBoxLayout(hero)
+        hero_row.setContentsMargins(24, 20, 24, 20)
+        hero_row.setSpacing(18)
 
         mark = QLabel("N")
-        mark.setFixedSize(46, 46)
+        mark.setFixedSize(52, 52)
         mark.setAlignment(Qt.AlignCenter)
         mark.setStyleSheet(
-            f"background: {COLOR_ACCENT}; color: #06121B; border-radius: 9px;"
-            f" font-family: '{FONT_HEADINGS}'; font-size: 24px; font-weight: 700;"
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #22D3EE, stop:1 #8B7CF6);"
+            " color: #06121B; border-radius: 12px;"
+            f" font-family: '{FONT_HEADINGS}'; font-size: 26px; font-weight: 800;"
         )
-        row.addWidget(mark, 0, Qt.AlignVCenter)
+        hero_row.addWidget(mark, 0, Qt.AlignVCenter)
 
         text_col = QVBoxLayout()
-        text_col.setSpacing(2)
+        text_col.setSpacing(3)
         text_col.setContentsMargins(0, 0, 0, 0)
-
-        eyebrow = QLabel("NEXARESOURCE IDE")
-        eyebrow.setStyleSheet(
-            f"color: {COLOR_ACCENT}; font-family: '{FONT_HEADINGS}';"
-            f" font-size: 10px; font-weight: 700; background: transparent;"
-        )
+        eyebrow = QLabel("NEXARESOURCE IDE  ·  QT RESOURCE WORKBENCH")
+        eyebrow.setObjectName("hero_eyebrow")
         text_col.addWidget(eyebrow)
-
-        title = QLabel("Qt resource workbench")
-        title.setStyleSheet(
-            f"color: {COLOR_TEXT_PRIMARY}; font-family: '{FONT_HEADINGS}';"
-            f" font-size: 22px; font-weight: 600; background: transparent;"
-        )
+        title = QLabel("Decompile · Inspect · Rebuild")
+        title.setObjectName("hero_title")
         text_col.addWidget(title)
-
-        sub = QLabel("Open a binary to scan resource pools, inspect entries and edit QML in place.")
-        sub.setStyleSheet(f"color: {COLOR_TEXT_SECONDARY}; font-size: 11px; background: transparent;")
+        sub = QLabel("Open a Qt binary — or drop one anywhere in this window — to scan resource pools, browse QML / images / JS, edit in place and patch back.")
+        sub.setObjectName("hero_sub")
+        sub.setWordWrap(True)
         text_col.addWidget(sub)
         text_col.addStretch()
-        row.addLayout(text_col, 1)
+        hero_row.addLayout(text_col, 1)
 
         action_col = QVBoxLayout()
-        action_col.setSpacing(6)
+        action_col.setSpacing(8)
         action_col.setContentsMargins(0, 0, 0, 0)
-        btn_open = QPushButton("Open binary")
+        btn_open = QPushButton("⤒  Open binary")
         btn_open.setObjectName("primary_button")
         btn_open.setCursor(Qt.PointingHandCursor)
-        btn_open.setFixedHeight(32)
-        btn_open.setMinimumWidth(150)
+        btn_open.setFixedHeight(36)
+        btn_open.setMinimumWidth(160)
         btn_open.clicked.connect(self.open_file)
         action_col.addWidget(btn_open)
-
         btn_find = QPushButton("Search resources")
         btn_find.setObjectName("ghost_button")
         btn_find.setCursor(Qt.PointingHandCursor)
-        btn_find.setFixedHeight(32)
+        btn_find.setFixedHeight(36)
         btn_find.clicked.connect(self.show_search)
         action_col.addWidget(btn_find)
         action_col.addStretch()
-        row.addLayout(action_col)
+        hero_row.addLayout(action_col)
+        col.addWidget(hero)
 
-        col.addWidget(band)
+        # ── Stats row (live after scan) ─────────────────────────────
+        stats_row = QHBoxLayout()
+        stats_row.setSpacing(10)
+        self.stat_pools = StatCard("Pools", "0", COLOR_ACCENT)
+        self.stat_files = StatCard("Files", "0", COLOR_ACCENT_2)
+        self.stat_size = StatCard("Payload", "0 B", COLOR_SUCCESS)
+        self.stat_qml = StatCard("QML files", "0", "#F472B6")
+        for card in (self.stat_pools, self.stat_files, self.stat_size, self.stat_qml):
+            stats_row.addWidget(card)
+        col.addLayout(stats_row)
+
+        # ── Workflow ────────────────────────────────────────────────
+        wf_title = QLabel("WORKFLOW")
+        wf_title.setObjectName("section_title")
+        col.addWidget(wf_title)
+        wf_row = QHBoxLayout()
+        wf_row.setSpacing(8)
+        steps = [
+            ("1", "Open", "Load a PE / DLL"),
+            ("2", "Analyze", "Scan pools (F5)"),
+            ("3", "Inspect", "Browse, edit QML, view hex"),
+            ("4", "Patch / Extract", "Write back or dump files"),
+        ]
+        for num, t, hint in steps:
+            card = QFrame()
+            card.setObjectName("workflow_card")
+            card.setMinimumHeight(62)
+            card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            r = QHBoxLayout(card)
+            r.setContentsMargins(12, 8, 12, 8)
+            r.setSpacing(10)
+            n = QLabel(num)
+            n.setObjectName("step_num")
+            n.setAlignment(Qt.AlignCenter)
+            r.addWidget(n, 0, Qt.AlignVCenter)
+            tc = QVBoxLayout()
+            tc.setSpacing(1)
+            tc.setContentsMargins(0, 0, 0, 0)
+            tt = QLabel(t)
+            tt.setObjectName("step_title")
+            tc.addWidget(tt)
+            th = QLabel(hint)
+            th.setObjectName("step_hint")
+            tc.addWidget(th)
+            r.addLayout(tc, 1)
+            wf_row.addWidget(card)
+            if num != "4":
+                arrow = QLabel("→")
+                arrow.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 14px;")
+                arrow.setAlignment(Qt.AlignCenter)
+                wf_row.addWidget(arrow)
+        col.addLayout(wf_row)
 
         # ── Quick actions ───────────────────────────────────────────
         quick = QLabel("QUICK ACTIONS")
         quick.setObjectName("section_title")
         col.addWidget(quick)
-
         cards = QHBoxLayout()
         cards.setSpacing(10)
         card_specs = (
             ("⤒", "Open a binary", "Load a PE and scan its pools.", COLOR_ACCENT, self.open_file),
-            ("◈", "Analyze pools", "Walk sizes, counts, compression.", COLOR_ACCENT_2,
-             self.analyze_current_file),
+            ("◈", "Analyze pools", "Walk sizes, counts, compression.", COLOR_ACCENT_2, self.analyze_current_file),
             ("⇩", "Extract all", "Dump every payload to a folder.", COLOR_SUCCESS, self.extract_all),
+            ("⌕", "Search", "Filter by name or path across pools.", "#F472B6", self.show_search),
         )
         for glyph, card_title, hint, tone, slot in card_specs:
             card = ActionCard(glyph, card_title, hint, accent=tone)
@@ -1574,44 +1886,127 @@ class NexaResourceIDE(QMainWindow):
             cards.addWidget(card)
         col.addLayout(cards)
 
-        # ── Shortcut rail ───────────────────────────────────────────
-        rail = QFrame()
-        rail.setObjectName("shortcut_rail")
-        rail.setFixedHeight(36)
-        rail.setStyleSheet(
-            f"QFrame#shortcut_rail {{ background: transparent;"
-            f" border: 1px solid {ui.BORDER_SOFT}; border-radius: 6px; }}"
-        )
-        rail_row = QHBoxLayout(rail)
-        rail_row.setContentsMargins(12, 0, 12, 0)
-        rail_row.setSpacing(8)
+        # ── Bottom two columns: Recent + Shortcuts/Formats ──────────
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(12)
 
-        def kbd(keys, label):
-            key = QLabel(keys)
-            key.setStyleSheet(
-                f"color: {COLOR_TEXT_SECONDARY}; background: {COLOR_BG_ELEVATED};"
-                f" border: 1px solid {COLOR_BORDER}; border-radius: 4px;"
-                f" padding: 1px 6px; font-family: '{FONT_CODE}'; font-size: 10px;"
-            )
-            text = QLabel(label)
-            text.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 10px; padding-right: 8px;")
-            rail_row.addWidget(key)
-            rail_row.addWidget(text)
+        recent_card = QFrame()
+        recent_card.setObjectName("recent_card")
+        recent_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        rc_layout = QVBoxLayout(recent_card)
+        rc_layout.setContentsMargins(16, 14, 16, 14)
+        rc_layout.setSpacing(8)
+        rc_layout.addWidget(make_section_header("Recent binaries"))
+        self.recent_list = QListWidget()
+        self.recent_list.setObjectName("recent_list")
+        self.recent_list.itemClicked.connect(self._open_recent)
+        self.recent_list.setMinimumHeight(96)
+        rc_layout.addWidget(self.recent_list, 1)
+        self.recent_empty = QLabel("No recent files yet — open a binary and it will appear here.")
+        self.recent_empty.setWordWrap(True)
+        self.recent_empty.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px;")
+        rc_layout.addWidget(self.recent_empty)
+        bottom_row.addWidget(recent_card, 3)
 
-        kbd("Ctrl+O", "open")
-        kbd("Ctrl+F", "find")
-        kbd("F5", "analyze")
-        rail_row.addStretch()
-        version = QLabel(f"v{APP_VERSION}")
-        version.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 10px;")
-        rail_row.addWidget(version)
-        col.addWidget(rail)
+        side_card = QFrame()
+        side_card.setObjectName("recent_card")
+        side_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        sc_layout = QVBoxLayout(side_card)
+        sc_layout.setContentsMargins(16, 14, 16, 14)
+        sc_layout.setSpacing(10)
+        sc_layout.addWidget(make_section_header("Keyboard shortcuts"))
+        shortcuts = [
+            ("Ctrl+O", "Open binary"),
+            ("Ctrl+F", "Find / search"),
+            ("F5", "Analyze"),
+            ("Ctrl+S", "Save editor"),
+            ("Ctrl+B", "Toggle sidebar"),
+            ("Ctrl+`", "Toggle panel"),
+            ("Ctrl+K", "Command palette"),
+        ]
+        for keys, label in shortcuts:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            k = QLabel(keys)
+            k.setObjectName("kbd")
+            row.addWidget(k)
+            t = QLabel(label)
+            t.setStyleSheet(f"color: {COLOR_TEXT_SECONDARY}; font-size: 11px;")
+            row.addWidget(t)
+            row.addStretch()
+            sc_layout.addLayout(row)
+        sc_layout.addSpacing(4)
+        sc_layout.addWidget(make_section_header("Supported formats"))
+        fmt_row = QHBoxLayout()
+        fmt_row.setSpacing(6)
+        for fmt in (".qml", ".js", ".png", ".svg", ".json", ".qss", ".txt"):
+            chip = QLabel(fmt)
+            chip.setObjectName("format_chip")
+            fmt_row.addWidget(chip)
+        fmt_row.addStretch()
+        sc_layout.addLayout(fmt_row)
+        sc_layout.addStretch()
+        bottom_row.addWidget(side_card, 2)
 
+        col.addLayout(bottom_row, 1)
         col.addStretch()
+
+        self._refresh_recent()
+
+    def _refresh_recent(self):
+        if not hasattr(self, "recent_list"):
+            return
+        self.recent_list.clear()
+        recent = self.settings.value("recent_files", [])
+        if isinstance(recent, str):
+            recent = [recent]
+        for path in recent[:8]:
+            item = QListWidgetItem(f"▤  {os.path.basename(path)}")
+            item.setData(Qt.UserRole, path)
+            item.setToolTip(path)
+            self.recent_list.addItem(item)
+        self.recent_empty.setVisible(len(recent) == 0)
+        self.recent_list.setVisible(len(recent) > 0)
+
+    def _open_recent(self, item):
+        path = item.data(Qt.UserRole)
+        if path and os.path.isfile(path):
+            self.start_scan(path)
+        elif path:
+            QMessageBox.warning(self, "Not found", f"File no longer exists:\n{path}")
+
+    def _push_recent(self, path):
+        recent = self.settings.value("recent_files", [])
+        if isinstance(recent, str):
+            recent = [recent]
+        if path in recent:
+            recent.remove(path)
+        recent.insert(0, path)
+        self.settings.setValue("recent_files", recent[:8])
+        self._refresh_recent()
+
+    def _update_stats(self):
+        total_files = sum(len(p.get("files", [])) for p in self.pools)
+        total_size = sum(p.get("total_size", sum(f.get("size", 0) for f in p.get("files", []))) for p in self.pools)
+        qml_count = sum(1 for p in self.pools for f in p.get("files", []) if f.get("name", "").lower().endswith(".qml"))
+        if hasattr(self, "stat_pools"):
+            self.stat_pools.set_value(len(self.pools))
+            self.stat_files.set_value(total_files)
+            self.stat_size.set_value(ui.fmt_size(total_size))
+            self.stat_qml.set_value(qml_count)
+        if hasattr(self, "status_counts"):
+            self.status_counts.setText(f"{len(self.pools)} pools · {total_files} files")
+        if hasattr(self, "sidebar_footer"):
+            self.sidebar_footer.setText(
+                f"{os.path.basename(self.file_path)} — {len(self.pools)} pools · {total_files} files · {ui.fmt_size(total_size)}"
+                if self.file_path else "Ready — no binary loaded"
+            )
+
 
     def init_inspector_view(self):
         layout = QVBoxLayout(self.inspector_tab)
         self.hex_text = QTextEdit()
+        self.hex_text.setObjectName("hex_text")
         self.hex_text.setReadOnly(True)
         self.hex_text.setFont(QFont(FONT_CODE, 10))
         self.hex_text.setStyleSheet(f"background: {COLOR_BG_MAIN}; border: none; color: {COLOR_TEXT_PRIMARY};")
@@ -1836,6 +2231,9 @@ class NexaResourceIDE(QMainWindow):
         self.is_loading = True
         self.sidebar_status.setStatus("loading")
         self.status_bar.showMessage("Scanning binary...")
+        self.status_msg.setText("Scanning binary…")
+        self.status_pill.setText("◌  SCANNING")
+        self.status_pill.setObjectName("status_pill_busy")
         self.log(f"Starting scan: {file_path}")
 
         # Show progress dialog
@@ -1866,6 +2264,13 @@ class NexaResourceIDE(QMainWindow):
         self.file_path = result['file_path']
 
         self.status_bar.showMessage(f"Loaded: {os.path.basename(self.file_path)}")
+        self.status_msg.setText(f"Loaded {os.path.basename(self.file_path)} — {len(self.pools)} pool(s)")
+        self.status_pill.setText("●  READY")
+        self.status_pill.setObjectName("status_pill")
+        self.file_chip.setText(f"▤  {os.path.basename(self.file_path)}")
+        self.file_chip.setToolTip(self.file_path)
+        self.status_file.setText(os.path.basename(self.file_path))
+        self._push_recent(self.file_path)
         self.log(f"Scan complete: {len(self.pools)} pool(s) found")
 
         # Update UI
@@ -1882,6 +2287,9 @@ class NexaResourceIDE(QMainWindow):
         # Select first pool
         if self.pools:
             self.pool_list.setCurrentRow(0)
+            self.btn_explorer.setChecked(True)
+            self.sidebar_title.setText("EXPLORER")
+            self.sidebar_stack.setCurrentIndex(0)
 
         self.sidebar_status.setStatus("idle")
 
@@ -1897,23 +2305,53 @@ class NexaResourceIDE(QMainWindow):
         self.pool_list.clear()
         for i, pool in enumerate(self.pools):
             version = pool.get('version', 3)
-            count = pool.get('file_count', len(pool.get('files', [])))
-            item = QListWidgetItem(f"Pool {i+1} (v{version}) · {count} files")
+            files = pool.get('files', [])
+            count = pool.get('file_count', len(files))
+            total = pool.get('total_size', sum(f.get('size', 0) for f in files))
+            item = QListWidgetItem(f"▦  Pool {i+1}   ·   v{version}   ·   {count} files   ·   {ui.fmt_size(total)}")
             item.setData(Qt.UserRole, i)
+            item.setToolTip(f"Qt resource pool v{version} — {count} files, {ui.fmt_size(total)}")
             self.pool_list.addItem(item)
 
         has_pools = len(self.pools) > 0
-        if has_pools:
-            self.pool_list.setCurrentRow(0)
-        if getattr(self, "tree_hint", None) is not None:
-            self.tree_hint.setVisible(not has_pools)
-
-        # Update pool empty state
         self.pool_list.setVisible(has_pools)
         self.pool_empty_state.setVisible(not has_pools)
+        self.pool_hint.setVisible(False)  # empty-state card covers this
+        if hasattr(self, "pool_count_badge"):
+            self.pool_count_badge.setText(str(len(self.pools)))
+        total_files = sum(len(p.get('files', [])) for p in self.pools)
+        if hasattr(self, "tree_count_badge"):
+            self.tree_count_badge.setText(str(total_files))
 
-        # Update tree empty state
+        # Pool overview page
+        self.source_changes.clear()
+        for i, pool in enumerate(self.pools):
+            files = pool.get('files', [])
+            total = pool.get('total_size', sum(f.get('size', 0) for f in files))
+            row = QTreeWidgetItem([f"Pool {i+1} (v{pool.get('version', 3)})", str(len(files)), ui.fmt_size(total)])
+            self.source_changes.addTopLevelItem(row)
+
+        # Outline: type breakdown
+        self.outline_tree.clear()
+        if has_pools:
+            from collections import Counter
+            exts = Counter()
+            for pool in self.pools:
+                for f in pool.get('files', []):
+                    name = f.get('name', '')
+                    ext = '.' + name.rsplit('.', 1)[-1].lower() if '.' in name else '(no ext)'
+                    exts[ext] += 1
+            for ext, n in exts.most_common(8):
+                item = QTreeWidgetItem([f"{ext}  —  {n} file{'s' if n != 1 else ''}"])
+                item.setForeground(0, QBrush(QColor(ui.file_type_color('x' + ext))))
+                self.outline_tree.addTopLevelItem(item)
+        else:
+            item = QTreeWidgetItem(["No outline — open a binary to see the type breakdown"])
+            item.setForeground(0, QBrush(QColor(COLOR_TEXT_MUTED)))
+            self.outline_tree.addTopLevelItem(item)
+
         self.update_tree_empty_state(has_pools)
+        self._update_stats()
 
     def update_pe_info(self):
         # Update PE info in inspector if available
@@ -1933,12 +2371,14 @@ class NexaResourceIDE(QMainWindow):
         self.output_log.append("\n".join(info_lines))
 
     def on_pool_selected(self, row):
-        if row < 0: return
+        if row < 0 or row >= len(self.pools):
+            return
         pool = self.pools[row]
         self.resource_tree.clear()
         files = pool.get('files', [])
 
-        root = QTreeWidgetItem(["Qt Resources"])
+        root = QTreeWidgetItem(["Qt Resources", ""])
+        root.setForeground(0, QBrush(QColor(COLOR_TEXT_SECONDARY)))
         self.resource_tree.addTopLevelItem(root)
 
         dirs = {}
@@ -1947,19 +2387,28 @@ class NexaResourceIDE(QMainWindow):
             parts = path.split('/')
             current = root
             for i, part in enumerate(parts):
-                if not part: continue
+                if not part:
+                    continue
                 if i == len(parts) - 1:
-                    item = QTreeWidgetItem([part])
+                    glyph = file_glyph(part)
+                    item = QTreeWidgetItem([f"{glyph}  {part}", ui.fmt_size(f.get('size', 0))])
+                    item.setForeground(0, QBrush(QColor(ui.file_type_color(part))))
+                    item.setForeground(1, QBrush(QColor(COLOR_TEXT_MUTED)))
                     item.setData(0, Qt.UserRole, f)
+                    item.setToolTip(0, path)
                     current.addChild(item)
                 else:
                     d_path = "/".join(parts[:i+1])
                     if d_path not in dirs:
-                        d_item = QTreeWidgetItem([part])
+                        d_item = QTreeWidgetItem([f"▸  {part}", ""])
+                        d_item.setForeground(0, QBrush(QColor(ui.FT_DIR)))
                         current.addChild(d_item)
                         dirs[d_path] = d_item
                     current = dirs[d_path]
         root.setExpanded(True)
+        self.tree_empty_state.setVisible(False)
+        self.tree_hint.setVisible(False)
+        self.resource_tree.setVisible(True)
         self.log(f"Pool {row+1}: {len(files)} resources loaded")
 
     def on_resource_selected(self):
@@ -1970,6 +2419,8 @@ class NexaResourceIDE(QMainWindow):
 
         self.selected_file = f
         self.update_properties(f)
+        self.breadcrumb_label.setText(f"Resources / {f.get('path', f.get('name', ''))}")
+        self.breadcrumb_icon.setText(file_glyph(f.get('name', '')))
         self.open_resource_in_editor(f)
         self.analyze_resource(f)
 
@@ -1977,24 +2428,43 @@ class NexaResourceIDE(QMainWindow):
         """Show/hide tree empty state based on whether resources are loaded"""
         self.resource_tree.setVisible(has_resources)
         self.tree_empty_state.setVisible(not has_resources)
+        # Hint only makes sense once a pool is selected (handled in on_pool_selected)
+        if not has_resources:
+            self.tree_hint.setVisible(False)
 
     def update_properties(self, f):
         self.prop_tree.clear()
         rows = 0
         if f:
+            # File card
+            name = f.get('name', 'unknown')
+            self.file_card_name.setText(name)
+            self.file_card_path.setText(f.get('path', ''))
+            self.file_card_icon.setText(file_glyph(name))
+            col = ui.file_type_color(name)
+            self.file_card_icon.setStyleSheet(
+                f"background: {ui.alpha(col, 0.12)}; color: {col}; border-radius: 9px; font-size: 18px;"
+            )
+            self.breadcrumb_badge.setText(name.rsplit('.', 1)[-1].upper() if '.' in name else 'BIN')
+            self.breadcrumb_badge.setVisible(True)
             for k, v in f.items():
                 if k == 'path':
                     continue
                 item = QTreeWidgetItem([str(k), str(v)])
                 item.setToolTip(0, str(k))
                 item.setToolTip(1, str(v))
+                item.setForeground(0, QBrush(QColor(COLOR_TEXT_MUTED)))
                 self.prop_tree.addTopLevelItem(item)
                 rows += 1
+        else:
+            self.file_card_name.setText("No resource selected")
+            self.file_card_path.setText("Select a file in the tree to inspect it")
+            self.file_card_icon.setText("▤")
+            self.breadcrumb_badge.setVisible(False)
 
         header = self.prop_tree.header()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
-
         self.prop_tree.setVisible(rows > 0)
         self.inspector_empty_state.setVisible(rows == 0)
 
@@ -2111,6 +2581,7 @@ class NexaResourceIDE(QMainWindow):
 
             # Add to debug console
             self.debug_output.append(f"[READ] {self.selected_file.get('name', 'unknown')} - {len(raw_data)} bytes")
+            self.hex_info_label.setText(f"{self.selected_file.get('name', '')} — {len(raw_data)} bytes — showing first 8 KB")
         else:
             if self.hex_text is not None:
                 self.hex_text.setPlainText("Failed to read resource data.")
@@ -2207,6 +2678,8 @@ class NexaResourceIDE(QMainWindow):
             lines.append(f"{i:08x}  {hex_part:<48}  |{asc_part}|")
         self.hex_text.setPlainText("\n".join(lines))
         self.inspector_hex.setPlainText("\n".join(lines))
+        if self.selected_file:
+            self.hex_info_label.setText(f"{self.selected_file.get('name', '')} — {len(raw_data)} bytes — showing first 8 KB")
         self.workspace_tabs.setCurrentWidget(self.inspector_tab)
 
     def update_image_display(self):
@@ -2337,8 +2810,10 @@ class NexaResourceIDE(QMainWindow):
             self.log(f"Saved image to {path}")
 
     # ── Activity Switching ──
-    def on_activity_changed(self):
+    def on_activity_changed(self, checked=None):
         btn = self.sender()
+        if btn is None:
+            return
         for b in self.activity_grp:
             b.setChecked(False)
         btn.setChecked(True)
@@ -2364,7 +2839,8 @@ class NexaResourceIDE(QMainWindow):
     # ── Actions ──
     def analyze_current_file(self):
         if not self.file_path:
-            QMessageBox.warning(self, "No File", "Please open a binary first.")
+            self.log("No binary loaded — opening file dialog.")
+            self.open_file()
             return
         self.log(f"Running analysis on {self.file_path}")
         # Ensure inspector tab exists
@@ -2399,10 +2875,34 @@ class NexaResourceIDE(QMainWindow):
             QMessageBox.information(self, "Success", f"Extracted {total} files to {out_dir}")
 
     def run_terminal_cmd(self):
-        cmd = self.term_input.text()
-        self.term_output.append(f">>> {cmd}")
+        cmd = self.term_input.text().strip()
+        self.term_output.append(f"nexaresource> {cmd}")
         self.term_input.clear()
-        self.term_output.append("[NexaResource] Command processed (mock mode)")
+        if not cmd:
+            return
+        low = cmd.lower()
+        if low == "help":
+            self.term_output.append("Commands: help, pools, resources, clear, open, analyze")
+        elif low == "pools":
+            for i, pool in enumerate(self.pools):
+                self.term_output.append(f"Pool {i+1} [v{pool.get('version', 3)}]: {pool.get('file_count', len(pool.get('files', [])))} files")
+            if not self.pools:
+                self.term_output.append("No pools loaded — open a binary first.")
+        elif low == "resources":
+            for i, pool in enumerate(self.pools):
+                self.term_output.append(f"Pool {i+1}:")
+                for f in pool.get('files', [])[:10]:
+                    self.term_output.append(f"  {f.get('path', 'unknown')}")
+                if len(pool.get('files', [])) > 10:
+                    self.term_output.append(f"  ... and {len(pool.get('files', [])) - 10} more")
+        elif low == "open":
+            self.open_file()
+        elif low == "analyze":
+            self.analyze_current_file()
+        elif low == "clear":
+            self.term_output.clear()
+        else:
+            self.term_output.append(f"Unknown command: {cmd}. Type 'help'.")
 
     def run_debug_cmd(self):
         cmd = self.debug_input.text()
@@ -2429,22 +2929,60 @@ class NexaResourceIDE(QMainWindow):
             self.debug_output.append(f"[NexaResource] Unknown command: {cmd}. Type 'help' for available commands.")
 
     def search_resources(self, text):
+        # Keep the three search fields in sync without recursion loops
+        for field in (getattr(self, "sidebar_search", None), getattr(self, "search_input", None), getattr(self, "toolbar_search", None)):
+            if field is not None and field.text() != text:
+                field.blockSignals(True)
+                field.setText(text)
+                field.blockSignals(False)
         if not text or not self.pools:
+            self.search_results.clear()
             return
         self.search_results.clear()
+        needle = text.lower()
+        hits = 0
         for i, pool in enumerate(self.pools):
             for f in pool.get('files', []):
-                if text.lower() in f.get('path', '').lower():
+                if needle in f.get('path', '').lower() or needle in f.get('name', '').lower():
                     item = QListWidgetItem(f"Pool {i+1} › {f.get('path', '')}")
                     item.setData(Qt.UserRole, f)
                     self.search_results.addItem(item)
+                    hits += 1
+                    if hits >= 200:
+                        break
+            if hits >= 200:
+                break
+        if hits == 0:
+            self.search_results.addItem(QListWidgetItem(f"No matches for '{text}'"))
+
+    def show_command_palette(self):
+        commands = [
+            ("Open Binary…", "Open a Qt binary (.exe / .dll / .bin) — Ctrl+O", self.open_file),
+            ("Analyze Current Binary", "Re-scan pools & entries — F5", self.analyze_current_file),
+            ("Extract All Resources…", "Dump every payload to a folder", self.extract_all),
+            ("Apply Resource Patch", "Write editor changes back to the image", self.apply_patch),
+            ("Save Editor", "Save the active QML/JS editor — Ctrl+S", lambda: self.save_qml_file()),
+            ("Format QML", "Reformat the active QML document — Ctrl+Shift+F", lambda: self.format_qml()),
+            ("Search Resources…", "Filter by name or path — Ctrl+F", self.show_search),
+            ("Toggle Sidebar", "Show / hide the explorer sidebar — Ctrl+B", self.toggle_sidebar),
+            ("Toggle Inspector", "Show / hide the inspector panel", self.toggle_right_sidebar),
+            ("Toggle Bottom Panel", "Show / hide output & terminal — Ctrl+`", self.toggle_bottom_panel),
+            ("Close All Tabs", "Close every editor tab except Welcome", self.close_all_tabs),
+            ("About NexaResource IDE", "Version & feature list", self.show_about),
+        ]
+        palette = CommandPalette(commands, self)
+        palette.exec()
 
     def show_search(self):
         self.btn_search.setChecked(True)
-        self.on_activity_changed()
+        self.sidebar_title.setText("SEARCH")
+        self.sidebar_stack.setCurrentIndex(1)
+        self.search_input.setFocus()
 
     def toggle_sidebar(self):
         self.sidebar.setVisible(not self.sidebar.isVisible())
+        if hasattr(self, "btn_toggle_sidebar"):
+            self.btn_toggle_sidebar.setChecked(self.sidebar.isVisible())
 
     def tile_windows_horizontally(self):
         self.log("Window layout tiled horizontally")
@@ -2470,16 +3008,20 @@ class NexaResourceIDE(QMainWindow):
             self.workspace_tabs.removeTab(index)
 
     def log(self, msg):
-        self.output_log.append(f"[NexaResource] {msg}")
+        from datetime import datetime
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.output_log.append(f"[{ts}]  {msg}")
         print(f"[NexaResource] {msg}")
 
     def show_about(self):
         QMessageBox.about(self, "About NexaResource IDE",
             f"{APP_NAME} v{APP_VERSION}\n\n"
-            "Advanced Qt Binary Inspection & Patching IDE\n"
-            "Features: Binary exploration, Qt resource discovery, "
-            "QML source workspace, resource patching, and more.\n\n"
-            "Built with PySide6")
+            "Qt Resource Workbench — Decompile · Inspect · Rebuild\n\n"
+            "• Scan PE binaries for Qt resource pools (v1/v2/v3)\n"
+            "• Browse QML, JS, images, SVG, JSON and QSS in place\n"
+            "• Hex inspector, syntax-highlighted QML editor, image viewer\n"
+            "• Extract payloads and patch resources back into the image\n\n"
+            "Built with PySide6 · Design System v3")
 
     def apply_global_styles(self):
         self.setStyleSheet(ui.stylesheet())

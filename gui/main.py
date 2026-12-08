@@ -1,3 +1,4 @@
+import os
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -12,10 +13,10 @@ def scan_pe_for_qres(file_path):
         "section_name": None
     }
 
-class QRayApp:
+class NexaResourceTkApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Q-Ray Desktop Workspace")
+        self.root.title("NexaResource IDE — Qt Resource Workbench")
         self.root.geometry("1000x600")
 
         # Create three-pane layout
@@ -84,5 +85,5 @@ class QRayApp:
 
 if __name__ == "__main__":
     root = tk.Tk()
-    app = QRayApp(root)
+    app = NexaResourceTkApp(root)
     root.mainloop()

@@ -3,8 +3,9 @@ Comprehensive test of NexaResource IDE workflow with BlueStacks HD-Player.exe
 """
 import sys
 import os
-sys.path.insert(0, 'D:/qray/venv/Lib/site-packages')
-sys.path.insert(0, 'D:/qray')
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(ROOT, 'venv', 'Lib', 'site-packages'))
+sys.path.insert(0, ROOT)
 
 from core.qt_resources import scan_resources, read_file
 from PySide6.QtWidgets import QApplication

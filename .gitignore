@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Build / output artifacts
+extracted_output/
+extracted_resources/
+build/
+dist/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+
+# Scratch / dev artifacts
+_shot*.png
+_before.png
+_run.log
+_run.err
+_patch_*.py
+_splice*.py
+_fix_*.py
+_sync_*.py
+_snap_*.py
+_new_*.txt
+_welcome*.txt
+
+# PyInstaller build output
+build/
+*.manifest
+.venv*/

@@ -4,7 +4,7 @@ import os
 pools = find_registered_pools("D:/BlueStacks_msi5/HD-Player.exe")
 print(f"Found {len(pools)} pools")
 
-out_dir = "D:/qray/extracted_output"
+out_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "extracted_output")
 os.makedirs(out_dir, exist_ok=True)
 
 for i, pool in enumerate(pools):

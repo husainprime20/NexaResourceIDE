@@ -3,16 +3,18 @@ import subprocess
 import os
 
 def create_venv():
-    """Create a new virtual environment in D:/qray/venv"""
-    if not os.path.exists("D:/qray/venv"):
+    """Create a new virtual environment in ./venv (NexaResource IDE)"""
+    venv_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "venv")
+    if not os.path.exists(venv_dir):
         print("Creating virtual environment...")
-        subprocess.run([sys.executable, "-m", "venv", "D:/qray/venv"])
+        subprocess.run([sys.executable, "-m", "venv", venv_dir])
     else:
         print("Virtual environment already exists")
 
 def install_pyside6():
     """Install PySide6 in the virtual environment"""
-    venv_python = "D:/qray/venv/Scripts/python.exe"
+    base = os.path.dirname(os.path.abspath(__file__))
+    venv_python = os.path.join(base, "venv", "Scripts", "python.exe") if os.name == "nt" else os.path.join(base, "venv", "bin", "python")
     print(f"Installing PySide6 in {venv_python}...")
     subprocess.run([venv_python, "-m", "pip", "install", "--no-cache-dir", "PySide6", "pefile", "pyelftools", "zstandard"])
 

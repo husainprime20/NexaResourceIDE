@@ -3,11 +3,11 @@ from tkinter import ttk, filedialog, messagebox
 import os
 import sys
 
-# Simple Tkinter GUI for Q-Ray
-class QRayTkApp:
+# NexaResource IDE — legacy Tkinter prototype (use gui/main_pyside.py for the full IDE)
+class NexaResourceTkApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Q-Ray Desktop Workspace (Tkinter)")
+        self.root.title("NexaResource IDE — Qt Resource Workbench (Tkinter)")
         self.root.geometry("800x600")
         self.file_path = None
         self.qres_data = None
@@ -130,5 +130,5 @@ class QRayTkApp:
 
 if __name__ == "__main__":
     root = tk.Tk()
-    app = QRayTkApp(root)
+    app = NexaResourceTkApp(root)
     root.mainloop()
