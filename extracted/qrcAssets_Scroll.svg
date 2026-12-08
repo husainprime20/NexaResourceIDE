@@ -1,0 +1,6 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+<rect x="28.5" y="3.5" width="4" height="29" stroke="white"/>
+<rect opacity="0.4" x="-0.5" y="0.5" width="25" height="29" transform="matrix(-1 0 0 1 28 3)" stroke="white"/>
+<rect opacity="0.1" width="24" height="28" transform="matrix(-1 0 0 1 28 4)" fill="white"/>
+<rect x="30" y="5" width="1" height="16" fill="#ED1C24"/>
+</svg>

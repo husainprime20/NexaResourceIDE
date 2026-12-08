@@ -1,0 +1,118 @@
+    def init_welcome_view(self):
+        """Landing surface: painted hero, quick actions, shortcut rail."""
+        outer = QVBoxLayout(self.welcome_tab)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        outer.addWidget(scroll)
+
+        page = QWidget()
+        page.setObjectName("welcome_page")
+        scroll.setWidget(page)
+
+        col = QVBoxLayout(page)
+        col.setContentsMargins(44, 34, 44, 34)
+        col.setSpacing(18)
+
+        # ── Hero ────────────────────────────────────────────────────
+        hero = HeroCard()
+        hero.setFixedHeight(236)
+        hero_col = QVBoxLayout(hero)
+        hero_col.setContentsMargins(34, 30, 34, 26)
+        hero_col.setSpacing(4)
+
+        eyebrow = QLabel("QT RESOURCE WORKBENCH")
+        eyebrow.setStyleSheet(
+            f"color: {COLOR_ACCENT}; font-family: '{FONT_HEADINGS}';"
+            f" font-size: 10px; font-weight: 700; background: transparent;"
+        )
+        hero_col.addWidget(eyebrow)
+
+        wordmark = QLabel("NexaResource")
+        wf = QFont(FONT_HEADINGS)
+        wf.setPixelSize(40)
+        wf.setBold(True)
+        wordmark.setFont(wf)
+        wordmark.setStyleSheet(f"color: {COLOR_TEXT_PRIMARY}; background: transparent;")
+        hero_col.addWidget(wordmark)
+
+        tagline = QLabel("Decompile · Inspect · Rebuild")
+        tagline.setStyleSheet(
+            f"color: {COLOR_TEXT_SECONDARY}; font-size: 13px; background: transparent;"
+        )
+        hero_col.addWidget(tagline)
+        hero_col.addSpacing(18)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        btn_open = QPushButton("⤒   Open binary")
+        btn_open.setObjectName("primary_button")
+        btn_open.setCursor(Qt.PointingHandCursor)
+        btn_open.setMinimumHeight(38)
+        btn_open.clicked.connect(self.open_file)
+        actions.addWidget(btn_open)
+
+        btn_find = QPushButton("Search resources")
+        btn_find.setObjectName("ghost_button")
+        btn_find.setCursor(Qt.PointingHandCursor)
+        btn_find.setMinimumHeight(38)
+        btn_find.clicked.connect(self.show_search)
+        actions.addWidget(btn_find)
+        actions.addStretch()
+        hero_col.addLayout(actions)
+        hero_col.addStretch()
+
+        col.addWidget(hero)
+
+        # ── Quick actions ───────────────────────────────────────────
+        cards = QHBoxLayout()
+        cards.setSpacing(12)
+
+        card_specs = (
+            ("⤒", "Open a binary", "PE + Qt resource pools, scanned off the UI thread.", COLOR_ACCENT),
+            ("◈", "Analyze pools", "Walk every resource, sizes and compression included.", COLOR_ACCENT_2),
+            ("⇩", "Extract all", "Dump every pool payload to a folder you choose.", COLOR_SUCCESS),
+        )
+        slots = (self.open_file, self.analyze_current_file, self.extract_all)
+        for (glyph, title, hint, tone), slot in zip(card_specs, slots):
+            card = ActionCard(glyph, title, hint, accent=tone)
+            card.clicked.connect(slot)
+            cards.addWidget(card)
+        col.addLayout(cards)
+
+        # ── Shortcut rail ───────────────────────────────────────────
+        rail = QFrame()
+        rail.setObjectName("shortcut_rail")
+        rail.setStyleSheet(
+            f"QFrame#shortcut_rail {{ background: {COLOR_BG_SECONDARY};"
+            f" border: 1px solid {ui.BORDER_SOFT}; border-radius: {ui.RADIUS}px; }}"
+        )
+        rail_row = QHBoxLayout(rail)
+        rail_row.setContentsMargins(18, 10, 18, 10)
+        rail_row.setSpacing(18)
+
+        def kbd(keys, label):
+            key = QLabel(keys)
+            key.setStyleSheet(
+                f"color: {COLOR_TEXT_PRIMARY}; background: {COLOR_BG_ELEVATED};"
+                f" border: 1px solid {COLOR_BORDER}; border-radius: 5px;"
+                f" padding: 2px 7px; font-family: '{FONT_CODE}'; font-size: 10px;"
+            )
+            text = QLabel(label)
+            text.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 11px;")
+            rail_row.addWidget(key)
+            rail_row.addWidget(text)
+
+        kbd("Ctrl+O", "open")
+        kbd("Ctrl+F", "find")
+        kbd("F5", "analyze")
+        rail_row.addStretch()
+        version = QLabel(f"NexaResource {APP_VERSION}")
+        version.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 10px;")
+        rail_row.addWidget(version)
+        col.addWidget(rail)
+
+        col.addStretch()

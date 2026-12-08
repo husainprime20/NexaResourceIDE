@@ -1,0 +1,8 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M34.5 6.5V1.5H29.5" stroke="#1A90FF" stroke-miterlimit="10" stroke-linecap="square"/>
+<path d="M34.5 29.5V34.5H29.5" stroke="#1A90FF" stroke-miterlimit="10" stroke-linecap="square"/>
+<path d="M1.5 6.5V1.5H6.5" stroke="#1A90FF" stroke-miterlimit="10" stroke-linecap="square"/>
+<path d="M1.5 29.5V34.5L6.5 34.5" stroke="#1A90FF" stroke-miterlimit="10" stroke-linecap="square"/>
+<path fill-rule="evenodd" clip-rule="evenodd" d="M9 8.5H8.5V9V11H9.5V9.5H26.5V11H27.5V9V8.5H27H9ZM27.5 16H26.5V19.286L23.4878 16H21.2193L16.664 21.9569L13.2107 18.5036L12.8773 18.1702L12.525 18.4834L9.5 21.1723V16H8.5V27V27.5H9L27 27.5L27.5 27.5V27V16ZM13.3769 16C13.9208 16.4885 14.64 16.7857 15.4286 16.7857C16.2172 16.7857 16.9364 16.4885 17.4802 16H13.3769ZM16.8674 11C16.4382 10.772 15.9484 10.6429 15.4286 10.6429C14.9087 10.6429 14.419 10.772 13.9898 11H16.8674ZM22.3204 16.2063L26.5 20.7659V26.5L9.5 26.5V22.5102L12.837 19.5441L16.3607 23.0678L16.7646 23.4717L17.1115 23.018L22.3204 16.2063Z" fill="#F7FAFF"/>
+<rect x="4" y="13" width="28" height="1" fill="#1A90FF"/>
+</svg>
