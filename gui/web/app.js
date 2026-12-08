@@ -7,12 +7,12 @@ const S = {
   pools: [],           // summary rows from backend
   poolIdx: -1,
   files: [],           // files of selected pool
-  flatList: null,      // filtered flat list while filtering
   selFile: -1,         // index into files
   tabs: [],            // {id, kind, title, cache}
   activeTab: 'welcome',
-  settings: { rain: true, bands: true, comet: false, spot: true, acrylic: false },
+  settings: { rain: true, bands: true, comet: false, spot: true, motion: false },
   scanRunning: false,
+  extracting: false,
   recent: [],
 };
 const $ = (s, r) => (r || document).querySelector(s);
@@ -23,8 +23,16 @@ const fmtNum = n => (n||0).toLocaleString('en-US');
 const fmtTime = () => { const d = new Date(); return d.toTimeString().slice(0,8); };
 const rpc = (name, ...args) => new Promise((resolve, reject) => {
   const b = window.pywebview && window.pywebview.api;
-  if (!b || typeof b[name] !== 'function') return reject(new Error('Backend bridge not ready'));
-  b[name](...args).then(resolve, reject);
+  if (!b || typeof b[name] !== 'function') {
+    const err = new Error('Backend bridge not ready (' + name + ')');
+    if (name !== 'poll') { try { logLine('err', err.message); } catch (_) {} }
+    return reject(err);
+  }
+  b[name](...args).then(resolve, err => {
+    const msg = 'bridge ' + name + ' failed: ' + (err && (err.message || err));
+    if (name !== 'poll') logLine('err', msg);
+    reject(new Error(msg));
+  });
 });
 
 /* ───────────────────────── toasts & logs ───────────────────────── */
@@ -66,7 +74,7 @@ function saveSettings() {
   $('#setBands').classList.toggle('on', S.settings.bands);
   $('#setComet').classList.toggle('on', S.settings.comet);
   $('#setSpot').classList.toggle('on', S.settings.spot);
-  $('#setAcrylic').classList.toggle('on', S.settings.acrylic);
+  $('#setMotion').classList.toggle('on', S.settings.motion);
   $('#panel').style.opacity = S.settings.bands ? .55 : 0;
 }
 function pushRecent(name, path) {
@@ -494,6 +502,7 @@ function spawnDrop() {
   drops.push({ x: Math.random() * W, y: -12, r: .8 + Math.random() * 2.1, vy: .5 + Math.random() * 1.6, wob: Math.random() * 6.3, op: .25 + Math.random() * .4 });
 }
 function fxTick() {
+  if (S.settings.motion) { fctx.clearRect(0, 0, W, H); requestAnimationFrame(fxTick); return; }
   fctx.clearRect(0, 0, W, H);
   const t = performance.now() / 1000;
   // drifting light bands
@@ -595,15 +604,10 @@ function toggleSettings() {
   $('#settings').classList.toggle('on', on); $('#scrim').classList.toggle('on', on);
   $('#settings').setAttribute('aria-hidden', String(!on));
 }
-async function setAcrylic(on) {
-  try { const r = await rpc('set_acrylic', on); if (!r || !r.ok) { S.settings.acrylic = false; saveSettings(); return toast((r && r.msg) || 'Acrylic not available'); } }
-  catch (e) { S.settings.acrylic = false; saveSettings(); return toast('Acrylic unavailable: ' + e.message); }
-  document.documentElement.classList.toggle('acrylic', on);
-}
 function bindSettings() {
   const bind = (id, key, fn) => $(id).addEventListener('click', () => { S.settings[key] = !S.settings[key]; saveSettings(); if (fn) fn(S.settings[key]); });
   bind('#setRain', 'rain'); bind('#setBands', 'bands'); bind('#setComet', 'comet'); bind('#setSpot', 'spot');
-  bind('#setAcrylic', 'acrylic', v => setAcrylic(v));
+  bind('#setMotion', 'motion', () => { const fx = $('#fx'); if (S.settings.motion) { fx.getContext('2d').clearRect(0, 0, fx.width, fx.height); } });
   $('#setClose').addEventListener('click', toggleSettings);
   $('#scrim').addEventListener('click', toggleSettings);
 }
@@ -675,13 +679,20 @@ function bindAll() {
     else toast('Drop not supported by this webview — use Open (Ctrl+O)');
   });
 }
+window.addEventListener('error', e => { try { logLine('err', 'JS error: ' + (e.message || 'unknown')); } catch (_) {} });
+window.addEventListener('unhandledrejection', e => {
+  try { logLine('err', 'async error: ' + ((e.reason && (e.reason.message || e.reason)) || 'unknown')); } catch (_) {}
+});
 function boot() {
   loadSettings(); saveSettings(); bindAll(); renderRecent();
   S.tabs = [{ id: 'welcome', kind: 'welcome', title: 'Welcome' }];
   activateTab('welcome');
   requestAnimationFrame(fxTick);
   logLine('info', 'NexaResource IDE v3.1.0 ready. Open a Qt binary to begin.');
-  document.documentElement.classList.toggle('acrylic', !!S.settings.acrylic);
+  const bridge = window.pywebview && window.pywebview.api;
+  logLine(bridge ? 'ok' : 'err', bridge ? 'Backend bridge connected (pywebview).'
+                                       : 'Backend bridge MISSING — this build cannot talk to Python.');
+  if (!bridge) toast('Backend bridge missing — see Output');
 }
 boot();
 })();

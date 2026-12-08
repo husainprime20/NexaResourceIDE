@@ -225,7 +225,7 @@ canvas{display:block}
 /* ── Inspector ───────────────────────────────────────────────── */
 #insp{display:flex;flex-direction:column;padding:13px 14px 10px;gap:9px}
 .file-card{flex:none;display:flex;align-items:center;gap:12px;padding:12px;border-radius:15px;border:1px solid var(--line-soft);background:linear-gradient(150deg,rgba(255,255,255,.07),rgba(255,255,255,.02));position:relative;overflow:hidden}
-.file-card::after{content:"";position:absolute;top:0;left:-70%;width:45%;height:100%;background:linear-gradient(100deg,transparent,rgba(255,255,255,.14),transparent);transform:skewX(-18deg);animation:cardSheen 5.5s var(--ease) infinite}
+.file-card::after{content:"";position:absolute;top:0;left:-70%;pointer-events:none;width:45%;height:100%;background:linear-gradient(100deg,transparent,rgba(255,255,255,.14),transparent);transform:skewX(-18deg);animation:cardSheen 5.5s var(--ease) infinite}
 @keyframes cardSheen{0%,55%{left:-80%}75%,100%{left:135%}}
 .fc-empty{display:flex;flex-direction:column;align-items:center;gap:7px;text-align:center;padding:14px 6px;color:var(--ink-3)}
 .fc-empty svg{width:38px;height:38px;stroke:var(--ink-4);fill:none;stroke-width:1.5;stroke-linejoin:round}
@@ -347,7 +347,3 @@ canvas{display:block}
 #toast{position:fixed;z-index:90;left:50%;bottom:190px;transform:translate(-50%,12px);opacity:0;background:rgba(18,18,22,.95);border:1px solid rgba(255,255,255,.16);color:#fff;font-size:11px;border-radius:10px;padding:8px 16px;transition:all .3s var(--ease);pointer-events:none;max-width:70vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #toast.on{opacity:1;transform:translate(-50%,0)}
 
-/* acrylic mode: page goes fully transparent so Windows DWM blur shows through */
-html.acrylic{background:transparent}
-html.acrylic body{background:transparent}
-html.acrylic #panel{opacity:.35}

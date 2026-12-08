@@ -144,6 +144,207 @@ class Api:
             self._extract_done = None
         return {'logs': new_logs, 'scan': scan, 'extract': extract}
 
+
+# ── Windows-native dialogs via ctypes (no pythonnet marshaling) ─────────
+# pywebview executes js_api calls on worker threads; on the Windows
+# EdgeChromium/WinForms backend, window.create_file_dialog() marshals
+# ShowDialog onto the owner form from a foreign thread and fails silently
+# (bare except -> None). We therefore talk to comdlg32/shell32 ourselves
+# on a self-managed STA thread. Deterministic, no COM apartment surprises.
+
+def _sta_call(fn):
+    """Run fn() in a fresh thread with COM initialized as STA."""
+    import ctypes
+    result, error = {}, {}
+
+    def runner():
+        try:
+            ctypes.windll.ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
+            result["value"] = fn()
+        except Exception as exc:  # surfaced to caller
+            error["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=runner, daemon=True)
+    t.start()
+    t.join()  # modal dialog — blocking here is fine, it is user-driven
+    if "error" in error:
+        raise RuntimeError(error["error"])
+    return result.get("value")
+
+
+def _win_open_file(title, filter_pairs):
+    """GetOpenFileNameW -> absolute path or None if cancelled."""
+    import ctypes
+    from ctypes import wintypes
+
+    comdlg32 = ctypes.windll.comdlg32
+    filt = "".join(f"{label}\0{pattern}\0" for label, pattern in filter_pairs) + "\0"
+    buf = ctypes.create_unicode_buffer(4096)
+
+    DWORD = ctypes.c_uint32
+    WORD = ctypes.c_uint16
+    HWND_ = ctypes.c_void_p
+    LPCWSTR = wintypes.LPCWSTR
+    LPWSTR = wintypes.LPWSTR
+
+    class OPENFILENAMEW(ctypes.Structure):
+        _fields_ = [("lStructSize", DWORD),
+                    ("hwndOwner", HWND_),
+                    ("hInstance", HWND_),
+                    ("lpstrFilter", LPCWSTR),
+                    ("lpstrCustomFilter", LPWSTR),
+                    ("nMaxCustFilter", DWORD),
+                    ("nFilterIndex", DWORD),
+                    ("lpstrFile", LPWSTR),
+                    ("nMaxFile", DWORD),
+                    ("lpstrFileTitle", LPWSTR),
+                    ("nMaxFileTitle", DWORD),
+                    ("lpstrInitialDir", LPCWSTR),
+                    ("lpstrTitle", LPCWSTR),
+                    ("Flags", DWORD),
+                    ("nFileOffset", WORD),
+                    ("nFileExtension", WORD),
+                    ("lpstrDefExt", LPCWSTR),
+                    ("lCustData", ctypes.c_longlong),
+                    ("lpfnHook", ctypes.c_void_p),
+                    ("lpTemplateName", LPCWSTR),
+                    ("pvReserved", ctypes.c_void_p),
+                    ("dwReserved", DWORD),
+                    ("FlagsEx", DWORD)]
+
+    OFN_PATHMUSTEXIST, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR = 0x00000800, 0x00001000, 0x00000008
+    ofn = OPENFILENAMEW()
+    ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+    ofn.hwndOwner = _app_hwnd()
+    ofn.lpstrFilter = filt
+    ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
+    ofn.nMaxFile = 4096
+    ofn.lpstrTitle = title
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR
+    ofn.nFilterIndex = 1
+
+    ok = comdlg32.GetOpenFileNameW(ctypes.byref(ofn))
+    return buf.value if ok else None
+
+
+def _win_save_file(title, default_name, filter_pairs):
+    """GetSaveFileNameW -> absolute path or None if cancelled."""
+    import ctypes
+    from ctypes import wintypes
+
+    comdlg32 = ctypes.windll.comdlg32
+    filt = "".join(f"{label}\0{pattern}\0" for label, pattern in filter_pairs) + "\0"
+    buf = ctypes.create_unicode_buffer(4096)
+    buf.value = default_name or "resource.bin"
+
+    DWORD = ctypes.c_uint32
+    WORD = ctypes.c_uint16
+    HWND_ = ctypes.c_void_p
+    LPCWSTR = wintypes.LPCWSTR
+    LPWSTR = wintypes.LPWSTR
+
+    class OPENFILENAMEW(ctypes.Structure):
+        _fields_ = [("lStructSize", DWORD),
+                    ("hwndOwner", HWND_),
+                    ("hInstance", HWND_),
+                    ("lpstrFilter", LPCWSTR),
+                    ("lpstrCustomFilter", LPWSTR),
+                    ("nMaxCustFilter", DWORD),
+                    ("nFilterIndex", DWORD),
+                    ("lpstrFile", LPWSTR),
+                    ("nMaxFile", DWORD),
+                    ("lpstrFileTitle", LPWSTR),
+                    ("nMaxFileTitle", DWORD),
+                    ("lpstrInitialDir", LPCWSTR),
+                    ("lpstrTitle", LPCWSTR),
+                    ("Flags", DWORD),
+                    ("nFileOffset", WORD),
+                    ("nFileExtension", WORD),
+                    ("lpstrDefExt", LPCWSTR),
+                    ("lCustData", ctypes.c_longlong),
+                    ("lpfnHook", ctypes.c_void_p),
+                    ("lpTemplateName", LPCWSTR),
+                    ("pvReserved", ctypes.c_void_p),
+                    ("dwReserved", DWORD),
+                    ("FlagsEx", DWORD)]
+
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OFN_NOCHANGEDIR = 0x00000002, 0x00000800, 0x00000008
+    ofn = OPENFILENAMEW()
+    ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+    ofn.hwndOwner = _app_hwnd()
+    ofn.lpstrFilter = filt
+    ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
+    ofn.nMaxFile = 4096
+    ofn.lpstrTitle = title
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    ok = comdlg32.GetSaveFileNameW(ctypes.byref(ofn))
+    return buf.value if ok else None
+
+
+def _win_pick_folder(title):
+    """SHBrowseForFolderW + SHGetPathFromIDListW -> path or None."""
+    import ctypes
+    from ctypes import wintypes
+
+    shell32 = ctypes.windll.shell32
+    ole32 = ctypes.windll.ole32
+    display = ctypes.create_unicode_buffer(260)
+
+    class BROWSEINFOW(ctypes.Structure):
+        _fields_ = [("hwndOwner", wintypes.HWND),
+                    ("pidlRoot", ctypes.c_void_p),
+                    ("pszDisplayName", wintypes.LPWSTR),
+                    ("lpszTitle", wintypes.LPCWSTR),
+                    ("ulFlags", wintypes.UINT),
+                    ("lpfn", ctypes.c_void_p),
+                    ("lParam", wintypes.LPARAM),
+                    ("iImage", wintypes.INT)]
+
+    BIF_RETURNONLYFSDIRS, BIF_NEWDIALOGSTYLE, BIF_EDITBOX = 0x0001, 0x0040, 0x0010
+    bi = BROWSEINFOW()
+    bi.hwndOwner = _app_hwnd()
+    bi.pszDisplayName = ctypes.cast(display, wintypes.LPWSTR)
+    bi.lpszTitle = title
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX
+
+    pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
+    if not pidl:
+        return None
+    try:
+        path_buf = ctypes.create_unicode_buffer(260)
+        if shell32.SHGetPathFromIDListW(pidl, path_buf):
+            return path_buf.value
+        return None
+    finally:
+        ole32.CoTaskMemFree(pidl)
+
+
+def _app_hwnd():
+    """Best-effort handle of the NexaResource window — used as dialog owner."""
+    if os.name != "nt":
+        return 0
+    try:
+        import ctypes
+        hwnd = ctypes.windll.user32.FindWindowW(None, APP_NAME)
+        return hwnd or 0
+    except Exception:
+        return 0
+
+
+def _native_open_file(title, filter_pairs):
+    """Windows-only native open dialog. Returns None on cancel or failure."""
+    if os.name != "nt":
+        return None
+    try:
+        return _sta_call(lambda: _win_open_file(title, filter_pairs))
+    except Exception:
+        return None
+
     # ── dialogs & actions ──────────────────────────────────────────
     def start_scan(self, path=None):
         if not HAVE_CORE:
@@ -157,6 +358,13 @@ class Api:
         return {'started': True, 'filePath': path, 'fileName': os.path.basename(path)}
 
     def _pick_open_dialog(self):
+        if os.name == 'nt':
+            path = _native_open_file('Open Qt binary — NexaResource IDE',
+                                     [('PE binaries (*.exe;*.dll;*.bin;*.qrc)', '*.exe;*.dll;*.bin;*.qrc'),
+                                      ('All files (*.*)', '*.*')])
+            if path is None:
+                self._log('info', 'Open dialog cancelled')
+            return path
         if self.window is None:
             return None
         try:
@@ -174,6 +382,14 @@ class Api:
         return result[0] if isinstance(result, (list, tuple)) else str(result)
 
     def _pick_save_dialog(self, default_name):
+        if os.name == 'nt':
+            try:
+                return _sta_call(lambda: _win_save_file('Extract / save resource — NexaResource IDE',
+                                                        default_name or 'resource.bin',
+                                                        [('All files (*.*)', '*.*')]))
+            except Exception:
+                self._log('err', 'Save dialog failed:\n' + traceback.format_exc())
+                return None
         if self.window is None:
             return None
         try:
@@ -191,6 +407,12 @@ class Api:
         return result[0] if isinstance(result, (list, tuple)) else str(result)
 
     def _pick_folder_dialog(self):
+        if os.name == 'nt':
+            try:
+                return _sta_call(lambda: _win_pick_folder('Choose destination folder for extraction'))
+            except Exception:
+                self._log('err', 'Folder dialog failed:\n' + traceback.format_exc())
+                return None
         if self.window is None:
             return None
         try:
@@ -401,61 +623,3 @@ class Api:
             return {'ok': True}
         except Exception as exc:
             return {'ok': False, 'msg': str(exc)}
-
-    # ── acrylic / DWM (Windows only) ───────────────────────────────
-    def set_acrylic(self, on):
-        if os.name != 'nt':
-            return {'ok': False, 'msg': 'Acrylic is available on Windows 10/11 only'}
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            on = bool(on)
-            user32 = ctypes.windll.user32
-            hwnd = user32.FindWindowW(None, APP_NAME)
-            if not hwnd:
-                return {'ok': False, 'msg': f'Window "{APP_NAME}" not found'}
-
-            class ACCENT_POLICY(ctypes.Structure):
-                _fields_ = [('AccentState', wintypes.DWORD),
-                            ('AccentFlags', wintypes.DWORD),
-                            ('GradientColor', wintypes.DWORD),
-                            ('AnimationId', wintypes.DWORD)]
-
-            class WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
-                _fields_ = [('Attribute', wintypes.DWORD),
-                            ('Data', ctypes.POINTER(ACCENT_POLICY)),
-                            ('SizeOfData', ctypes.c_size_t)]
-
-            ACCENT_DISABLED = 0
-            ACCENT_ENABLE_ACRYLIC = 4
-            WCA_ACCENT_POLICY = 19
-
-            accent = ACCENT_POLICY()
-            if on:
-                accent.AccentState = ACCENT_ENABLE_ACRYLIC
-                accent.AccentFlags = 2                 # draw all borders
-                accent.GradientColor = 0xCC0E0E12       # AABBGGRR — dark tint ~80% alpha
-            else:
-                accent.AccentState = ACCENT_DISABLED
-                accent.GradientColor = 0
-            data = WINDOWCOMPOSITIONATTRIBDATA()
-            data.Attribute = WCA_ACCENT_POLICY
-            data.Data = ctypes.pointer(accent)
-            data.SizeOfData = ctypes.sizeof(accent)
-            result = user32.SetWindowCompositionAttribute(hwnd, ctypes.pointer(data))
-            if result == 0:
-                return {'ok': False, 'msg': 'SetWindowCompositionAttribute rejected the request'}
-
-            # Rounded corners (Win11 DWM) + dark immersive frame
-            try:
-                dwm = ctypes.windll.dwmapi
-                corner = wintypes.DWORD(2)             # DWMWCP_ROUND
-                dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
-                dark = wintypes.DWORD(1)               # DWMWA_USE_IMMERSIVE_DARK_MODE
-                dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
-            except Exception:
-                pass
-            return {'ok': True, 'active': on}
-        except Exception as exc:
-            return {'ok': False, 'msg': f'Acrylic failed: {exc}'}

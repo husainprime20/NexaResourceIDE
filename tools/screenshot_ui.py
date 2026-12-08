@@ -72,7 +72,6 @@ window.pywebview = { api: (() => {
     win_minimize: async () => ({ ok: true }),
     win_toggle_max: async () => ({ ok: true }),
     win_close: async () => ({ ok: true }),
-    set_acrylic: async () => ({ ok: false, msg: 'Disabled in preview build' }),
   };
 })() };
 """

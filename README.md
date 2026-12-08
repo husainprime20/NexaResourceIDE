@@ -8,7 +8,7 @@ application, and it will discover the `qres` pools, list every file inside
 them (QML, JavaScript, images, SVGs, JSON, QSS…), and let you inspect, edit,
 extract and patch them.
 
-Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & acrylic design system
+Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon design system
 (legacy PySide6 UI still ships in-repo — see *Legacy UI*).
 
 ---
@@ -18,7 +18,7 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & acrylic d
 - **Frameless glass window** — custom title bar, near-black gradient,
   translucent blurred cards, ambient rain-on-glass canvas FX, custom glow
   cursor and a settings popup (rain / light bands / edge comet / cursor
-  spotlight / Windows acrylic blur via DWM).
+  spotlight / reduced-motion toggle).
 - **Binary loading** — open a PE file (Ctrl+O or drag & drop); it is scanned
   on a background thread with live Output-panel logging.
 - **Pool browser** — every Qt resource pool found in the image is listed with

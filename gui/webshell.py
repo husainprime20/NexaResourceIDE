@@ -35,13 +35,18 @@ def launch():
 
     api = Api()
 
+    # NOTE on window chrome: we deliberately do NOT use transparent=True.
+    # On the Windows EdgeChromium backend, transparency flips the WinForms
+    # host to a color-keyed transparent window (TransparencyKey), and several
+    # systems end up with a dead-input window (renders fine, clicks pass
+    # through). The page background is opaque anyway, so transparency buys us
+    # nothing and costs input reliability.
     kwargs = dict(
         js_api=api,
         width=1440,
         height=900,
         min_size=(1180, 720),
         frameless=True,
-        transparent=True,
         background_color='#0B0B0D',
         easy_drag=False,          # we drive dragging via .pywebview-drag-region
         text_select=False,
@@ -49,8 +54,6 @@ def launch():
     try:
         window = webview.create_window(APP_NAME, index, **kwargs)
     except Exception:
-        # Fallback: some backends reject transparent/frameless combos
-        kwargs.pop('transparent', None)
         kwargs['frameless'] = False
         window = webview.create_window(APP_NAME, index, **kwargs)
 
