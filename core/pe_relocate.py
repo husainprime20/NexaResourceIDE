@@ -56,10 +56,12 @@ def _align(value, alignment):
 
 
 def build_relocated_image(data, file_info, new_content):
+    # returns (image, updated_file_info, description)
     """
     Pure function: (image_bytes, updated_file_info) for the patched image,
     or raises RelocationError. Exposed for testing.
     """
+    STRATEGY = f"new section {SECTION_NAME.decode()}"
     if file_info.get('flags') not in (FLAG_FILE, FLAG_FILE_COMP):
         raise RelocationError(f"resource flags {file_info.get('flags')} cannot be relocated")
 
@@ -159,9 +161,28 @@ def build_relocated_image(data, file_info, new_content):
     new_info['relocated'] = True
 
     # ── verify the WHOLE pool against the new image ──────────────
-    sections2 = sections + [{'name': SECTION_NAME.decode(), 'va': new_va, 'raw_ptr': new_raw,
-                             'raw_size': payload_rawsize, 'virt_size': payload_vsize,
-                             'chars': CHARACTERISTICS}]
+    _verify_whole_pool(bytes(grown), image, file_info, data_rva, new_content)
+
+    return bytes(grown), new_info, STRATEGY, comp_desc
+
+
+def _verify_whole_pool(image, original, file_info, data_rva, new_content):
+    """
+    Re-parse the patched image with pefile (never trust our own section
+    bookkeeping) and confirm: (a) the PE loads, (b) every untouched resource
+    reads back byte-identical, (c) the patched resource reads back exactly
+    as the edit. Raises RelocationError on any mismatch.
+    """
+    try:
+        pe = pefile.PE(data=io.BytesIO(image).getvalue())
+    except Exception as exc:
+        raise RelocationError(f"patched image does not parse as PE: {exc}")
+    sections2 = get_pe_sections(pe)
+    max_end = max((s['va'] + s['virt_size'] for s in sections2), default=0)
+    if max_end > pe.OPTIONAL_HEADER.SizeOfImage:
+        pe.close()
+        raise RelocationError("SizeOfImage does not cover the patched sections — image discarded")
+    pe.close()
     pool_link = {
         'found': True,
         'tree_offset': file_info.get('tree_offset', 0),
@@ -171,24 +192,144 @@ def build_relocated_image(data, file_info, new_content):
         'version': file_info.get('version', 3),
         'explicit_bases': True,
     }
-    files = files_in_pool(bytes(grown), sections2, pool_link)
+    files = files_in_pool(image, sections2, pool_link)
     if not files:
         raise RelocationError("re-scan of the patched pool failed — image discarded")
     target_path = file_info.get('path') or file_info.get('name')
     for f in files:
-        content = read_file(bytes(grown), f)
+        content = read_file(image, f)
         if f.get('path') == target_path:
             if content != new_content:
                 raise RelocationError("patched resource did not read back — image discarded")
         else:
-            original = read_file(bytes(image), f)
-            if original is None:
-                # unreadable both before and after — leave it alone
+            original_content = read_file(original, f)
+            if original_content is None:
                 continue
-            if content != original:
+            if content != original_content:
                 raise RelocationError(f"resource {f.get('path')} changed unexpectedly — image discarded")
 
-    return bytes(grown), new_info, comp_desc
+
+def grow_section_image(data, file_info, new_content):
+    """
+    Fallback for binaries whose headers have zero room for another section
+    header: GROW the section that contains the pool's payload. The payload
+    is inserted at the end of that section's raw data; SizeOfRawData grows by
+    FileAlignment steps, VirtualSize grows by the exact payload length, and
+    every later section's raw offset shifts by the same amount. The
+    Authenticode certificate table (the only data directory that stores a
+    file offset rather than an RVA) is shifted too when it lies beyond the
+    insertion point. ImageBase-relative RVAs never move, so the pool's
+    offset-from-data-base node values stay valid for every untouched file.
+    Returns (image_bytes, updated_file_info, strategy, compression) or raises RelocationError.
+    """
+    STRATEGY = "grown section containing the payload"
+    if file_info.get('flags') not in (FLAG_FILE, FLAG_FILE_COMP):
+        raise RelocationError(f"resource flags {file_info.get('flags')} cannot be relocated")
+
+    image = bytes(data)
+    pe = None
+    try:
+        pe = pefile.PE(data=io.BytesIO(image).getvalue())
+        nt_off = pe.NT_HEADERS.get_file_offset()
+        opt = pe.OPTIONAL_HEADER
+        is_pe32_plus = (opt.Magic == 0x20B)
+        size_of_opt = pe.FILE_HEADER.SizeOfOptionalHeader
+        sec_table = nt_off + 4 + 20 + size_of_opt
+        sec_align = opt.SectionAlignment
+        file_align = opt.FileAlignment
+        nsections = pe.FILE_HEADER.NumberOfSections
+        num_rva_sizes = getattr(opt, 'NumberOfRvaAndSizes', 16)
+        # Security directory (index 4) — the only data directory whose
+        # VirtualAddress field stores a FILE offset (documented PE quirk)
+        security = None
+        if num_rva_sizes > 4:
+            sec_dir = opt.DATA_DIRECTORY[4]
+            sec_off_val = getattr(sec_dir, 'VirtualAddress', 0)
+            if sec_off_val:
+                security = (sec_off_val, getattr(sec_dir, 'Size', 0))
+        sections = get_pe_sections(pe)
+    except Exception as exc:
+        if pe is not None:
+            pe.close()
+        raise RelocationError(f"cannot parse PE structure: {exc}")
+    else:
+        pe.close()
+
+    # payload (same slot byte-format, best-fit compression)
+    flags = file_info['flags']
+    new_content = bytes(new_content)
+    if flags == FLAG_FILE_COMP:
+        best_name, best = min(pe_writer._fit_candidates(new_content), key=lambda x: len(x[1]))
+        payload = struct.pack(">II", len(best), len(new_content)) + best
+        comp_desc = best_name
+    else:
+        payload = struct.pack(">I", len(new_content)) + new_content
+        comp_desc = "stored"
+
+    entry = file_info.get('entry_offset', 0)
+    container = None
+    for s in sections:
+        if s['raw_ptr'] <= entry < s['raw_ptr'] + s['raw_size']:
+            container = s
+            break
+    if container is None:
+        raise RelocationError("cannot find the PE section holding this resource")
+
+    insertion = container['raw_ptr'] + container['raw_size']
+    grown_n = _align(len(payload), file_align)
+
+    # shift image tail, splicing payload at the end of the container section
+    grown = bytearray(image[:insertion]) + payload + b'\x00' * (grown_n - len(payload)) + image[insertion:]
+
+    # grow the container section: VirtualSize += payload len, SizeOfRawData += grown_n
+    container_idx = next(i for i, s in enumerate(sections) if s is container)
+    hdr_off = sec_table + container_idx * 40
+    struct.pack_into('<I', grown, hdr_off + 8, s['virt_size'] + len(payload))     # VirtualSize
+    struct.pack_into('<I', grown, hdr_off + 16, s['raw_size'] + grown_n)           # SizeOfRawData
+
+    # shift raw pointers of all sections after the container
+    delta = grown_n
+    for idx, s in enumerate(sections):
+        if s['raw_ptr'] >= insertion:
+            struct.pack_into('<I', grown, sec_table + idx * 40 + 20, s['raw_ptr'] + delta)
+
+    # shift the certificate table offset if it lies beyond the insertion point
+    if security:
+        sec_off_val, _ = security
+        opt_off = nt_off + 4 + 20
+        sec_dir_off = opt_off + (112 if is_pe32_plus else 96) + 4 * 8
+        if sec_off_val >= insertion:
+            struct.pack_into('<I', grown, sec_dir_off, sec_off_val + delta)
+    # zero checksum (PE32+ Checksum at opt+64)
+    opt_off = nt_off + 4 + 20
+    struct.pack_into('<I', grown, opt_off + 64, 0)
+
+    # SizeOfImage: bump only if the grown section now ends past it
+    opt_off = nt_off + 4 + 20
+    size_of_image = struct.unpack_from('<I', grown, opt_off + 56)[0]
+    new_end_va = s['va'] + s['virt_size'] + len(payload)
+    if new_end_va > size_of_image:
+        struct.pack_into('<I', grown, opt_off + 56, _align(new_end_va, sec_align))
+
+    # repoint the pool node
+    node_off = file_info.get('node_offset')
+    data_rva = file_info.get('pool_data_rva')
+    if node_off is None or data_rva is None:
+        raise RelocationError("resource node location not recorded — cannot relocate")
+    new_va = s['va'] + s['virt_size']           # payload starts right after old section content
+    value = new_va - data_rva
+    if not (0 <= value < 0xFFFFFFFF):
+        raise RelocationError("new payload lands too far from the resource data base")
+    struct.pack_into('>I', grown, node_off + 10, value)
+
+    new_info = dict(file_info)
+    new_info['entry_offset'] = insertion
+    new_info['size'] = len(payload)
+    new_info['relocated'] = True
+
+    _verify_whole_pool(bytes(grown), image, file_info, data_rva, new_content)
+
+    return bytes(grown), new_info, STRATEGY, comp_desc
 
 
 def relocate_file(path, file_info, new_content, backup_path=None):
@@ -200,10 +341,19 @@ def relocate_file(path, file_info, new_content, backup_path=None):
     with open(path, 'rb') as fh:
         image = fh.read()
 
+    errors = []
+    built = None
     try:
-        new_image, new_info, comp_desc = build_relocated_image(image, file_info, new_content)
+        built = build_relocated_image(image, file_info, new_content)
     except RelocationError as exc:
-        return False, f"relocation aborted — {exc}", None
+        errors.append(f"new-section path: {exc}")
+        try:
+            built = grow_section_image(image, file_info, new_content)
+        except RelocationError as exc2:
+            errors.append(f"section-growth path: {exc2}")
+    if built is None:
+        return False, "relocation aborted — " + "; ".join(errors), None
+    new_image, new_info, strategy_desc, comp_desc = built
 
     try:
         backup = pe_writer.replace_binary_atomic(path, new_image, backup_path=backup_path)
@@ -229,6 +379,6 @@ def relocate_file(path, file_info, new_content, backup_path=None):
         return False, f"post-write verification error ({exc}) — original kept at {backup}", backup
 
     return (True,
-            f"relocated into new section {SECTION_NAME.decode()} ({comp_desc}) — "
-            f"no slot limit · backup: {os.path.basename(backup)}",
+            f"relocated via {strategy_desc} ({comp_desc}) — no slot limit · "
+            f"backup: {os.path.basename(backup)}",
             backup)

@@ -45,12 +45,16 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
   **Rebuild** patches every edited tab, then strips QV4 bytecode and
   re-scans. Edits are **refit** automatically: the engine re-encodes with a
   zstd (22/19/15/9/3) + zlib-9 ladder and keeps the smallest output. If no
-  encoding fits the slot, the payload is **relocated into a new appended PE
-  section** (`.nres0`) and the resource's pool node is repointed at it —
-  effectively **no byte ceiling**. Round-trip verification of the whole pool,
-  first `.bak` kept, atomic replace — works even on running executables; when
-  the running process blocks the replace, the patched image is staged and
-  applied on the next reboot (Windows session manager, needs admin).
+  encoding fits the slot, the payload is **relocated** — either into a new
+  appended PE section (`.nres0`) when the headers have room for one more
+  section header, or by **growing the section that contains the pool**
+  (shifting later sections and the certificate table) when they don't — the
+  resource's pool node is repointed either way. Effectively **no byte
+  ceiling**, verified by whole-pool re-parse (every untouched resource must
+  read back byte-identical). Round-trip verification, first `.bak` kept,
+  atomic replace — works even on running executables; when the running
+  process blocks the replace, the patched image is staged and applied on the
+  next reboot (Windows session manager, needs admin).
 - **Strip AOT (QV4)** — invalidates embedded QV4 bytecode units in place so
   Qt recompiles your QML/JS at runtime (`Tools → Strip AOT (QV4)`); `.bak`
   backup written first.

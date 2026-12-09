@@ -189,14 +189,15 @@ def stage_pending(target, image, cause):
         with open(staged, 'wb') as fh:
             fh.write(image)
     except OSError as e2:
-        return None, (f"cannot write staged pending file ({e2}); original untouched ({cause})")
+        return None, (f"file is locked and the staged copy could not be written either ({e2}). "
+                      f"Original untouched.")
     if schedule_replace_on_reboot(target, staged):
-        return staged, (f"FILE LOCKED by the running process — patched image staged as "
+        return staged, (f"file is locked by the running process — patched image staged as "
                         f"{os.path.basename(staged)} and scheduled to be applied automatically "
-                        f"on the next reboot. Or close the app and Rebuild.")
-    return staged, (f"cannot replace {os.path.basename(target)}: {cause} — close the running "
-                    f"program (e.g. quit BlueStacks) or run as administrator, then Rebuild "
-                    f"(patched image kept at {os.path.basename(staged)})")
+                        f"on the next reboot")
+    return staged, (f"file is locked by the running process — close the app (e.g. quit "
+                    f"BlueStacks) or run the IDE as administrator, then Rebuild. The patched "
+                    f"image is kept at {os.path.basename(staged)}")
 
 
 def patch_entry(data, file_info, new_content):
