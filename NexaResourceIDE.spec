@@ -15,6 +15,16 @@ zs_datas, zs_binaries, zs_hidden = collect_all('zstandard')
 # pywebview ships JS shims + platform backends; grab everything.
 web_datas, web_binaries, web_hidden = collect_all('webview')
 
+# Embed a local YouTube Data API key INTO the exe when youtube_api_key.txt
+# exists at build time (gitignored — never committed). CI creates it from the
+# NEXARESOURCE_YOUTUBE_KEY secret just before PyInstaller runs; local builds
+# pick up the developer's own key file the same way. Forks without the file
+# build a working keyless exe (public-page scrape path stays available).
+_yt_key_path = os.path.join(root, 'youtube_api_key.txt')
+_yt_datas = [(_yt_key_path, '.')] if os.path.isfile(_yt_key_path) else []
+if _yt_datas:
+    print('SPEC: embedding youtube_api_key.txt into the build')
+
 a = Analysis(
     ['run_gui.py'],
     pathex=[root],
@@ -22,7 +32,7 @@ a = Analysis(
     datas=[
         ('assets/icon.png', 'assets'),
         ('gui/web', 'gui/web'),          # HTML/CSS/JS frontend + icon
-    ] + zs_datas + web_datas,
+    ] + _yt_datas + zs_datas + web_datas,
     hiddenimports=[
         'core', 'core.binary', 'core.qt_resources', 'core.qres_parser',
         'pefile', 'pyelftools',

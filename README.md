@@ -79,7 +79,17 @@ Data API v3 key and is not used anywhere in the app.
    the `AIza…` key. (Recommended: restrict it → *API restrictions → YouTube
    Data API v3*. Do **not** set HTTP-referrer restrictions — the request does
    not come from a browser.)
-5. Give the app the key, either way:
+5. Give the app the key, any of these (checked in this order):
+   - **Baked into the exe at build time (embedded):** leave a
+     `youtube_api_key.txt` at the repo root when you run PyInstaller (or the
+     packaging script) — the spec adds it to the bundle and the frozen app
+     reads it from its extraction directory. It is gitignored and never
+     committed. In GitHub Actions, set a repository secret named
+     `NEXARESOURCE_YOUTUBE_KEY` and the workflow writes the file before the
+     build, so every CI artifact embeds the key.
+     **Warning for public repos:** the embedded key is trivially extractable
+     from the exe — anyone with the artifact can pull it out. Restrict the
+     key (below) if you distribute builds.
    - **Local file (easiest):** create `youtube_api_key.txt` next to the
      executable (or in the repo root for dev) containing just the key. It
      is gitignored and never committed.

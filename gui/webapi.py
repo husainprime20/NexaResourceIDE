@@ -82,6 +82,8 @@ def _read_local_yt_key():
         import sys as _sys
         candidates = []
         if getattr(_sys, 'frozen', False):
+            # onefile: the key baked in via the spec's datas lands here
+            candidates.append(getattr(_sys, '_MEIPASS', ''))
             candidates.append(os.path.dirname(_sys.executable))
         else:
             here = os.path.dirname(os.path.abspath(__file__))
