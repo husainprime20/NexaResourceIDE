@@ -36,3 +36,8 @@ build/
 
 # UI preview screenshots (CI artifact)
 ui-preview/
+
+# Local YouTube Data API key — NEVER commit
+youtube_api_key.txt
+yt_api_key*
+*.api-key

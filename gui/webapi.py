@@ -72,6 +72,33 @@ def _hexdump(data, base=0, limit=4096):
     return '\n'.join(lines)
 
 
+def _read_local_yt_key():
+    """
+    Fallback key source for the About → YouTube live card: a youtube_api_key.txt
+    file next to the executable (frozen builds) or in the repo/cwd (dev runs).
+    The file is gitignored and never committed. Returns '' when absent.
+    """
+    try:
+        import sys as _sys
+        candidates = []
+        if getattr(_sys, 'frozen', False):
+            candidates.append(os.path.dirname(_sys.executable))
+        else:
+            here = os.path.dirname(os.path.abspath(__file__))
+            candidates.append(os.path.dirname(here))      # repo root
+            candidates.append(os.getcwd())
+        for base in candidates:
+            p = os.path.join(base, 'youtube_api_key.txt')
+            if os.path.isfile(p):
+                with open(p, 'r', encoding='utf-8', errors='ignore') as fh:
+                    key = fh.read().strip()
+                    if key:
+                        return key
+    except Exception:
+        pass
+    return ''
+
+
 def _http_get_text(url, headers=None, timeout=6.0):
     import urllib.request
     req = urllib.request.Request(url, headers=headers or {})
@@ -619,7 +646,9 @@ class Api:
         handle = (yt_handle or '').strip()
         if handle and not handle.startswith('@'):
             handle = '@' + handle
-        key = (yt_key or '').strip() or os.environ.get('NEXARESOURCE_YOUTUBE_KEY', '').strip()
+        key = ((yt_key or '').strip()
+                or os.environ.get('NEXARESOURCE_YOUTUBE_KEY', '').strip()
+                or _read_local_yt_key())
         channel_url = f'https://www.youtube.com/{handle}' if handle else None
         if not handle:
             out['youtube'] = {'ok': False, 'error': 'no-handle', 'message': 'No channel configured'}
@@ -670,9 +699,25 @@ class Api:
                         'channelUrl': channel_url,
                     }
             except urllib.error.HTTPError as exc:
-                out['youtube'] = {'ok': False, 'error': f'http-{exc.code}',
-                                  'message': f'YouTube API returned HTTP {exc.code} — check the API key',
-                                  'handle': handle, 'channelUrl': f'https://www.youtube.com/{handle}'}
+                reason = ''
+                try:
+                    err_body = _json.loads(exc.read().decode('utf-8', errors='replace'))
+                    err = err_body.get('error') or {}
+                    reason = ((err.get('errors') or [{}])[0] or {}).get('reason') or str(err.get('message') or '')[:120]
+                except Exception:
+                    reason = ''
+                hints = {
+                    'keyInvalid': 'API key rejected — create a fresh key (AIza…) in Google Cloud → Credentials',
+                    'quotaExceeded': 'Daily YouTube API quota exhausted — resets midnight Pacific (10,000 units/day)',
+                    'dailyLimitExceeded': 'Daily YouTube API quota exhausted — resets midnight Pacific',
+                    'accessNotConfigured': 'YouTube Data API v3 is OFF in this project — enable it in APIs & Services → Library',
+                    'forbidden': 'Key restrictions block this call — set Application restrictions: None, API restrictions: YouTube Data API v3',
+                    'keyExpired': 'API key expired — create a new one',
+                }
+                message = hints.get(reason) or (f'YouTube API HTTP {exc.code}' + (f' ({reason})' if reason else ' — check the API key'))
+                out['youtube'] = {'ok': False, 'error': f'http-{exc.code}', 'reason': reason or None,
+                                  'message': message,
+                                  'handle': handle, 'channelUrl': channel_url}
             except Exception as exc:
                 out['youtube'] = {'ok': False, 'error': 'offline',
                                   'message': f'Could not reach YouTube ({exc.__class__.__name__})',

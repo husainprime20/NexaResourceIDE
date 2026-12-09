@@ -53,9 +53,8 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
 - **About with live profiles** — Settings → About shows the version/build and
   three live cards wired to the author's profiles: Discord presence via
   Lanyard (status dot + current activity), GitHub public profile, and the
-  YouTube channel (public page scrape — or richer stats with a YouTube
-  Data API v3 key in `NEXARESOURCE_YOUTUBE_KEY`). All three degrade to
-  link-cards offline.
+  YouTube channel (public page scrape out of the box — official numbers
+  with a Data API v3 key; see below). All three degrade to link-cards offline.
 - **Command palette** — `Ctrl+K` fuzzy command launcher.
 - **Recent files** — persisted locally for one-click re-open.
 - **Bottom dock** — timestamped output log + built-in terminal
@@ -64,6 +63,34 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
   `clear`, with Up/Down history).
 - **Status bar** — live counts (pools / files / bytes), file chip, READY /
   SCANNING pill.
+
+### Official YouTube numbers (YouTube Data API v3)
+
+The card works out of the box (public channel-page scrape, no key needed).
+For official live numbers — exact subscriber/video counts — use a free API
+key. Note: the OAuth **Client ID** (`…apps.googleusercontent.com`) is *not* a
+Data API v3 key and is not used anywhere in the app.
+
+1. Open Google Cloud Console (`console.cloud.google.com`) with the Google
+   account that owns the channel.
+2. Create or select a project.
+3. **APIs & Services → Library** → search **YouTube Data API v3** → **Enable**.
+4. **APIs & Services → Credentials → Create credentials → API key** — copy
+   the `AIza…` key. (Recommended: restrict it → *API restrictions → YouTube
+   Data API v3*. Do **not** set HTTP-referrer restrictions — the request does
+   not come from a browser.)
+5. Give the app the key, either way:
+   - **Local file (easiest):** create `youtube_api_key.txt` next to the
+     executable (or in the repo root for dev) containing just the key. It
+     is gitignored and never committed.
+   - **Environment variable:** `setx NEXARESOURCE_YOUTUBE_KEY "AIza…"` in a
+     new terminal, then relaunch the app.
+
+Quota: `channels.list` costs **1 unit** per call against a default
+10,000 units/day — the About panel refreshes every 45 s, so this is
+negligible. If the key is wrong, disabled, or over-quota the card says
+exactly which (`keyInvalid` / `accessNotConfigured` / `quotaExceeded`)
+instead of a generic HTTP 400.
 
 ## Quick start
 
