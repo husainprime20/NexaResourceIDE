@@ -58,6 +58,7 @@ def launch():
         window = webview.create_window(APP_NAME, index, **kwargs)
 
     api._window = window
+    _harden_frameless_hwnd()
 
     try:
         webview.start(debug=False)
@@ -66,3 +67,30 @@ def launch():
         sys.stderr.write("On Windows this app needs WebView2 (bundled with Edge).\n")
         return 1
     return 0
+
+
+def _harden_frameless_hwnd():
+    """
+    Give the frameless window a thin resizable border (WS_THICKFRAME) plus
+    minimize/maximize box style bits. Without this, a frameless WinForms
+    window has no resize hit-testing: the taskbar swallow bug aside, the
+    window could not be resized at all and Aero Snap never engaged.
+    Best-effort — failures are logged, never fatal.
+    """
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        GWL_STYLE = -16
+        WS_THICKFRAME, WS_MINIMIZEBOX, WS_MAXIMIZEBOX = 0x00040000, 0x00020000, 0x00010000
+        hwnd = ctypes.windll.user32.FindWindowW(None, APP_NAME)
+        if not hwnd:
+            return
+        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_STYLE)
+        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_STYLE,
+                                            style | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_FRAMECHANGED = 0x0002, 0x0001, 0x0004, 0x0020
+        ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
+    except Exception as exc:  # pragma: no cover - cosmetic hardening
+        sys.stderr.write(f'NexaResource IDE: window hardening skipped — {exc}\n')

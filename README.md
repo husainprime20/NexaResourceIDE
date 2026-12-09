@@ -51,9 +51,11 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
 - **Extract** — dump selected resources (save dialog) or every payload from
   every pool (`Extract All…`) with a success modal + confetti.
 - **About with live profiles** — Settings → About shows the version/build and
-  three live cards: Discord presence via Lanyard (status dot + current
-  activity), GitHub public profile, and YouTube channel stats (optional
-  Data API key). All three degradable to link-cards offline.
+  three live cards wired to the author's profiles: Discord presence via
+  Lanyard (status dot + current activity), GitHub public profile, and the
+  YouTube channel (public page scrape — or richer stats with a YouTube
+  Data API v3 key in `NEXARESOURCE_YOUTUBE_KEY`). All three degrade to
+  link-cards offline.
 - **Command palette** — `Ctrl+K` fuzzy command launcher.
 - **Recent files** — persisted locally for one-click re-open.
 - **Bottom dock** — timestamped output log + built-in terminal

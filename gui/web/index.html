@@ -118,16 +118,16 @@
     <div class="filter-wrap">
       <svg class="filter-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
       <input id="filter" type="text" placeholder="Filter resources…   /" autocomplete="off" spellcheck="false">
-      <div class="type-wrap">
-        <select id="typeFilter" title="Filter by resource kind" aria-label="Filter by kind">
-          <option value="all">All</option>
-          <option value="qml">QML</option>
-          <option value="js">JS</option>
-          <option value="img">Images</option>
-          <option value="text">Text</option>
-          <option value="other">Other</option>
-        </select>
-        <svg class="type-caret" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+      <div class="type-wrap" id="typeFilterWrap">
+        <button class="type-btn" id="typeFilterBtn" aria-haspopup="listbox" aria-expanded="false" title="Filter by resource kind"><span id="typeFilterLabel">All</span><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+        <div class="type-pop" id="typeFilterPop" role="listbox" aria-label="Resource kind">
+          <button class="kd-item on" data-kind="all" role="option" aria-selected="true"><i class="kd-dot all"></i>All</button>
+          <button class="kd-item" data-kind="qml" role="option" aria-selected="false"><i class="kd-dot qml"></i>QML</button>
+          <button class="kd-item" data-kind="js" role="option" aria-selected="false"><i class="kd-dot js"></i>JS</button>
+          <button class="kd-item" data-kind="img" role="option" aria-selected="false"><i class="kd-dot img"></i>Images</button>
+          <button class="kd-item" data-kind="text" role="option" aria-selected="false"><i class="kd-dot text"></i>Text</button>
+          <button class="kd-item" data-kind="other" role="option" aria-selected="false"><i class="kd-dot other"></i>Other</button>
+        </div>
       </div>
     </div>
 
@@ -366,11 +366,7 @@
         </div>
         <button class="icon-btn sm" id="dcRefresh" title="Refresh presence"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.3M21 3v6h-6"/></svg></button>
       </div>
-      <div class="lc-config">
-        <input id="dcId" type="text" inputmode="numeric" spellcheck="false" autocomplete="off" placeholder="Discord user ID (e.g. 1493634080921620490)">
-        <button class="btn-mini primary" id="dcApply">Apply</button>
-      </div>
-      <div class="lc-hint" id="dcHint">Live via Lanyard. Join <b>discord.gg/lanyard</b> once and this card shows your real-time status &amp; activity.</div>
+      <div class="lc-hint" id="dcHint">Live via Lanyard — status and current activity, refreshed while this panel is open.</div>
 
       <!-- GitHub -->
       <div class="link-card" id="ghCard">
@@ -385,10 +381,7 @@
         </div>
         <button class="icon-btn sm" id="ghCopy" title="Copy profile URL"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button>
       </div>
-      <div class="lc-config">
-        <input id="ghUser" type="text" spellcheck="false" autocomplete="off" placeholder="GitHub username">
-        <button class="btn-mini primary" id="ghApply">Apply</button>
-      </div>
+
 
       <!-- YouTube -->
       <div class="link-card" id="ytCard">
@@ -403,12 +396,7 @@
         </div>
         <button class="icon-btn sm" id="ytCopy" title="Copy channel URL"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button>
       </div>
-      <div class="lc-config">
-        <input id="ytUser" type="text" spellcheck="false" autocomplete="off" placeholder="@channel-handle">
-        <button class="btn-mini primary" id="ytApply">Apply</button>
-        <input id="ytKey" type="text" spellcheck="false" autocomplete="off" placeholder="YouTube Data API key (optional — enables live stats)">
-      </div>
-      <div class="lc-hint" id="ytHint">Live subscriber / video counts need a free YouTube Data API v3 key. Without one the card still links your channel.</div>
+      <div class="lc-hint" id="ytHint">Live sub count via the public channel page; richer stats with <b>NEXARESOURCE_YOUTUBE_KEY</b> (YouTube Data API v3, <span class="mono">AIza…</span>).</div>
     </div>
 
     <div class="about-sec" style="margin-top:14px">CREDITS</div>

@@ -72,6 +72,36 @@ def _hexdump(data, base=0, limit=4096):
     return '\n'.join(lines)
 
 
+def _http_get_text(url, headers=None, timeout=6.0):
+    import urllib.request
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode('utf-8', errors='replace')
+
+
+def _parse_youtube_channel(html):
+    """
+    Best-effort extraction of channel name / avatar / counts from the public
+    channel page. YouTube's markup changes often — every step is guarded and
+    returns None rather than garbage.
+    """
+    import re as _re
+    if not html:
+        return None
+    def _first(pattern):
+        m = _re.search(pattern, html)
+        return m.group(1) if m else None
+
+    title = (_first(r'<meta property="og:title" content="([^"]+)"')
+             or _first(r'"title":"([^"]{2,120})"'))
+    avatar = _first(r'<meta property="og:image" content="([^"]+)"')
+    subs = _first(r'"subscriberCountText":\{"simpleText":"([^"]+)"')
+    vids = _first(r'"videoCountText":\{"simpleText":"([^"]+)"')
+    if not title and not subs:
+        return None
+    return {'title': title, 'avatar': avatar, 'subscribers': subs, 'videos': vids}
+
+
 class Api:
     """Methods here are exposed to JavaScript as window.pywebview.api.*"""
 
@@ -589,13 +619,28 @@ class Api:
         handle = (yt_handle or '').strip()
         if handle and not handle.startswith('@'):
             handle = '@' + handle
-        key = (yt_key or '').strip()
+        key = (yt_key or '').strip() or os.environ.get('NEXARESOURCE_YOUTUBE_KEY', '').strip()
+        channel_url = f'https://www.youtube.com/{handle}' if handle else None
         if not handle:
-            out['youtube'] = {'ok': False, 'error': 'no-handle', 'message': 'Enter a YouTube @handle'}
+            out['youtube'] = {'ok': False, 'error': 'no-handle', 'message': 'No channel configured'}
         elif not key:
-            out['youtube'] = {'ok': False, 'error': 'no-key',
-                              'message': 'Add a YouTube Data API key for live stats — the channel still links below',
-                              'handle': handle, 'channelUrl': f'https://www.youtube.com/{handle}'}
+            # No API key — try the public channel page (degrades to link-card on any failure)
+            try:
+                page = _http_get_text(channel_url, {'User-Agent': ua['User-Agent']}, timeout=6.0)
+                parsed = _parse_youtube_channel(page)
+            except Exception:
+                parsed = None
+            if parsed:
+                out['youtube'] = {'ok': True, 'live': 'scrape',
+                                  'title': parsed.get('title') or handle,
+                                  'avatarUrl': parsed.get('avatar'),
+                                  'subscribersText': parsed.get('subscribers'),
+                                  'videosText': parsed.get('videos'),
+                                  'handle': handle, 'channelUrl': channel_url}
+            else:
+                out['youtube'] = {'ok': False, 'error': 'no-key',
+                                  'message': 'Live stats need a YouTube Data API v3 key (set NEXARESOURCE_YOUTUBE_KEY)',
+                                  'handle': handle, 'channelUrl': channel_url}
         else:
             try:
                 import urllib.parse
@@ -612,15 +657,17 @@ class Api:
                     st = it.get('statistics') or {}
                     thumbs = (sn.get('thumbnails') or {})
                     thumb = (thumbs.get('medium') or thumbs.get('default') or {}).get('url')
+                    subs = int(st['subscriberCount']) if str(st.get('subscriberCount', '')).isdigit() else None
+                    vids = int(st['videoCount']) if str(st.get('videoCount', '')).isdigit() else None
                     out['youtube'] = {
-                        'ok': True,
+                        'ok': True, 'live': 'api',
                         'title': sn.get('title') or handle,
                         'description': (sn.get('description') or '')[:180],
                         'avatarUrl': thumb,
-                        'subscribers': int(st['subscriberCount']) if str(st.get('subscriberCount', '')).isdigit() else None,
-                        'videos': int(st['videoCount']) if str(st.get('videoCount', '')).isdigit() else None,
+                        'subscribersText': (f'{subs:,}' if subs is not None else None),
+                        'videosText': (f'{vids:,}' if vids is not None else None),
                         'handle': handle,
-                        'channelUrl': f'https://www.youtube.com/{handle}',
+                        'channelUrl': channel_url,
                     }
             except urllib.error.HTTPError as exc:
                 out['youtube'] = {'ok': False, 'error': f'http-{exc.code}',
@@ -643,6 +690,14 @@ class Api:
             return {'ok': False, 'msg': str(exc)}
 
     def win_toggle_max(self):
+        # Windows: maximize to the MONITOR WORK AREA via the raw HWND so the
+        # taskbar is never covered (frameless pywebview maximize fills the
+        # whole monitor, which is what swallowed the taskbar).
+        if os.name == 'nt':
+            try:
+                return self._win_toggle_max_native()
+            except Exception as exc:
+                self._log('err', f'native maximize failed, falling back: {exc}')
         try:
             if self._window is None:
                 return {'ok': False, 'msg': 'no window'}
@@ -654,6 +709,51 @@ class Api:
             return {'ok': True, 'maximized': self._max_state}
         except Exception as exc:
             return {'ok': False, 'msg': str(exc)}
+
+    def _win_toggle_max_native(self):
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        hwnd = _app_hwnd()
+        if not hwnd:
+            raise OSError('window handle not found')
+
+        MONITOR_DEFAULTTONEAREST = 2
+        SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
+        SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE = 0x0020, 0x0002, 0x0001
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [('cbSize', wintypes.DWORD),
+                        ('rcMonitor', wintypes.RECT),
+                        ('rcWork', wintypes.RECT),
+                        ('dwFlags', wintypes.DWORD)]
+
+        if not getattr(self, '_saved_rect', None):
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                raise OSError('GetWindowRect failed')
+            self._saved_rect = (rect.left, rect.top,
+                                rect.right - rect.left, rect.bottom - rect.top)
+
+        if not self._max_state:
+            mon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if not user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+                raise OSError('GetMonitorInfoW failed')
+            wa = mi.rcWork
+            ok = user32.SetWindowPos(hwnd, 0, wa.left, wa.top,
+                                     wa.right - wa.left, wa.bottom - wa.top,
+                                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        else:
+            left, top, w, h = self._saved_rect
+            ok = user32.SetWindowPos(hwnd, 0, left, top, w, h,
+                                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        if not ok:
+            raise OSError('SetWindowPos failed')
+        self._max_state = not self._max_state
+        return {'ok': True, 'maximized': self._max_state}
 
     def win_close(self):
         try:

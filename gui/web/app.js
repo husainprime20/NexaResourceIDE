@@ -12,6 +12,7 @@ const S = {
   activeTab: 'welcome',
   settings: { rain: true, bands: true, comet: false, spot: true, motion: false,
               theme: 'mono', showExplorer: true, showInspector: true, showDock: true },
+  kindFilter: 'all',
   scanRunning: false,
   extracting: false,
   recent: [],
@@ -182,6 +183,26 @@ async function pollBridge() {
   }
 }
 
+
+/* ───────────────────────── type filter dropdown ───────────────────────── */
+const KIND_LABELS = { all: 'All', qml: 'QML', js: 'JS', img: 'Images', text: 'Text', other: 'Other' };
+function closeTypePop() { const w = $('#typeFilterWrap'); if (w) { w.classList.remove('open'); $('#typeFilterBtn').setAttribute('aria-expanded', 'false'); } }
+function bindTypeFilter() {
+  const wrap = $('#typeFilterWrap'); if (!wrap) return;
+  $('#typeFilterBtn').addEventListener('click', e => {
+    e.stopPropagation();
+    const open = wrap.classList.toggle('open');
+    $('#typeFilterBtn').setAttribute('aria-expanded', String(open));
+  });
+  $$('.kd-item', wrap).forEach(item => item.addEventListener('click', () => {
+    S.kindFilter = item.dataset.kind || 'all';
+    $('#typeFilterLabel').textContent = KIND_LABELS[S.kindFilter] || 'All';
+    $$('.kd-item', wrap).forEach(x => { const on = x === item; x.classList.toggle('on', on); x.setAttribute('aria-selected', String(on)); });
+    closeTypePop(); buildTree();
+  }));
+  document.addEventListener('click', closeTypePop);
+}
+
 /* ───────────────────────── pool list & tree ───────────────────────── */
 function totalFiles() { return S.pools.reduce((a, p) => a + (p.file_count || 0), 0); }
 function totalBytes() { return S.pools.reduce((a, p) => a + (p.total_size || 0), 0); }
@@ -227,7 +248,7 @@ const fileName = p => String(p || '').split('/').filter(Boolean).pop() || 'file'
 function buildTree() {
   const host = $('#tree'); host.innerHTML = '';
   const filter = $('#filter').value.trim().toLowerCase();
-  const kindFilter = ($('#typeFilter') && $('#typeFilter').value) || 'all';
+  const kindFilter = S.kindFilter || 'all';
   const kindOfName = n => {
     const e = (String(n || '').split('.').pop() || '').toLowerCase();
     if (e === 'qml') return 'qml';
@@ -801,10 +822,7 @@ function bindWorkspace() {
 }
 
 /* ───────────────────────── about · live presence ───────────────────────── */
-const PRES_KEYS = { dcId: 'nr.discordId', ghUser: 'nr.githubUser', ytUser: 'nr.ytHandle', ytKey: 'nr.ytKey' };
-const PRES_DEFAULTS = { dcId: '1493634080921620490', ghUser: 'husainprime20', ytUser: '@husainprime20', ytKey: '' };
-function presGet(k) { try { const v = localStorage.getItem(PRES_KEYS[k]); return v === null || v === undefined ? PRES_DEFAULTS[k] : v; } catch (_) { return PRES_DEFAULTS[k]; } }
-function presSet(k, v) { try { localStorage.setItem(PRES_KEYS[k], v); } catch (_) {} }
+const PROFILE = { discordId: '1493634080921620490', github: 'husainprime20', youtube: '@nova_xis20' };
 const fmtCompact = n => { n = Number(n) || 0; if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M'; if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K'; return String(n); };
 const STATUS_TXT = { online: 'Online', idle: 'Idle', dnd: 'Do not disturb', offline: 'Offline' };
 const ACT_VERB = { 0: 'Playing', 1: 'Streaming', 2: 'Listening to', 3: 'Watching', 5: 'Competing in' };
@@ -818,7 +836,7 @@ function setImgOrMonogram(imgId, monogramId, url) {
 }
 function renderDiscord(d) {
   const name = $('#dcName'), handle = $('#dcHandle'), act = $('#dcActivity'), st = $('#dcStatus'), hint = $('#dcHint');
-  const id = presGet('dcId');
+  const id = PROFILE.discordId;
   if (!d || !d.ok) {
     name.textContent = 'Discord';
     handle.textContent = id ? '@user ' + id.slice(-4) : '@unknown';
@@ -839,8 +857,8 @@ function renderDiscord(d) {
 }
 function renderGithub(g) {
   const name = $('#ghName'), handle = $('#ghHandle'), stats = $('#ghStats');
-  const user = presGet('ghUser');
-  handle.textContent = '@' + user.replace(/^@/, '');
+  const user = PROFILE.github;
+  handle.textContent = '@' + user;
   if (!g || !g.ok) {
     name.textContent = 'GitHub';
     stats.textContent = (g && g.message) || 'Profile unavailable';
@@ -854,28 +872,23 @@ function renderGithub(g) {
 }
 function renderYoutube(y) {
   const name = $('#ytName'), handle = $('#ytHandle'), stats = $('#ytStats'), hint = $('#ytHint');
-  const h = presGet('ytUser') || '@husainprime20';
-  handle.textContent = h.startsWith('@') ? h : '@' + h;
+  handle.textContent = PROFILE.youtube;
   if (!y || !y.ok) {
     name.textContent = 'YouTube';
-    if (y && y.error === 'no-key') {
-      stats.textContent = 'Channel linked — add an API key for live stats';
-    } else {
-      stats.textContent = (y && y.message) || 'Channel unavailable';
-    }
+    stats.textContent = (y && y.message) || 'Channel unavailable';
     setImgOrMonogram('ytAva', 'ytMonogram', null);
     return;
   }
   name.textContent = y.title || 'YouTube';
   handle.textContent = y.handle || handle.textContent;
-  const subs = y.subscribers !== null && y.subscribers !== undefined ? fmtCompact(y.subscribers) + ' subscribers' : 'subscriber count hidden';
-  const vids = y.videos !== null && y.videos !== undefined ? fmtCompact(y.videos) + ' videos' : '';
-  stats.textContent = [subs, vids].filter(Boolean).join(' · ');
+  const subs = y.subscribersText ? y.subscribersText + (/subscriber/.test(y.subscribersText) ? '' : ' subscribers') : null;
+  const vids = y.videosText ? y.videosText + (/video/.test(y.videosText) ? '' : ' videos') : null;
+  stats.textContent = [subs, vids].filter(Boolean).join(' · ') || 'Channel linked';
   setImgOrMonogram('ytAva', 'ytMonogram', y.avatarUrl);
 }
 async function refreshLive() {
   try {
-    const r = await rpc('live_profile', presGet('dcId'), presGet('ghUser'), presGet('ytUser'), presGet('ytKey'));
+    const r = await rpc('live_profile', PROFILE.discordId, PROFILE.github, PROFILE.youtube, '');
     renderDiscord(r.discord); renderGithub(r.github); renderYoutube(r.youtube);
   } catch (e) {
     $('#dcActivity').textContent = 'Bridge unreachable for presence';
@@ -888,19 +901,10 @@ const copyText = async (text, okMsg) => {
   catch (_) { toast('Clipboard unavailable'); }
 };
 function bindAbout() {
-  $('#dcApply').addEventListener('click', () => { presSet('dcId', $('#dcId').value.trim()); refreshLive(); });
-  $('#ghApply').addEventListener('click', () => { presSet('ghUser', $('#ghUser').value.trim().replace(/^@/, '')); refreshLive(); });
-  $('#ytApply').addEventListener('click', () => { presSet('ytUser', $('#ytUser').value.trim()); presSet('ytKey', $('#ytKey').value.trim()); refreshLive(); });
   $('#dcRefresh').addEventListener('click', refreshLive);
-  $('#ghCopy').addEventListener('click', () => copyText('https://github.com/' + presGet('ghUser').replace(/^@/, ''), 'GitHub link copied'));
-  $('#ytCopy').addEventListener('click', () => { const h = presGet('ytUser'); copyText('https://www.youtube.com/' + (h.startsWith('@') ? h : '@' + h), 'YouTube link copied'); });
+  $('#ghCopy').addEventListener('click', () => copyText('https://github.com/' + PROFILE.github, 'GitHub link copied'));
+  $('#ytCopy').addEventListener('click', () => copyText('https://www.youtube.com/' + PROFILE.youtube, 'YouTube link copied'));
   $('#aboutRepo').addEventListener('click', () => copyText('https://github.com/husainprime20/NexaResourceIDE', 'Repository URL copied'));
-}
-function prefillProfileInputs() {
-  $('#dcId').value = presGet('dcId');
-  $('#ghUser').value = presGet('ghUser');
-  $('#ytUser').value = presGet('ytUser');
-  $('#ytKey').value = presGet('ytKey');
 }
 let liveTimer = null;
 function toggleSettingsLive(on) {
@@ -1004,7 +1008,7 @@ function bindAll() {
   $('#binBrowse').addEventListener('click', () => startScan(null));
   $('#poolOpenBtn').addEventListener('click', () => startScan(null));
   $('#filter').addEventListener('input', buildTree);
-  $('#typeFilter').addEventListener('change', buildTree);
+  bindTypeFilter();
   $('#actOpen').addEventListener('click', openSelected);
   $('#actExtract').addEventListener('click', extractSelected);
   $('#actCopy').addEventListener('click', copySelectedPath);
@@ -1056,6 +1060,7 @@ function bindAll() {
   $('#modalDone').addEventListener('click', hideSuccessModal);
   $('#scrim');
   bindChrome(); bindSettings(); bindAbout(); bindMenus(); bindWorkspace();
+  $('.tb-drag').addEventListener('dblclick', () => rpc('win_toggle_max').catch(() => {}));
   // tree double-click to open (selects the row first, like a native tree)
   $('#tree').addEventListener('dblclick', e => {
     const row = e.target.closest('.tree-row:not(.dir)');
@@ -1081,7 +1086,7 @@ function bindAll() {
     else if (mod && e.key === '1') { e.preventDefault(); togglePanel('showExplorer'); }
     else if (mod && e.key === '2') { e.preventDefault(); togglePanel('showInspector'); }
     else if (mod && e.shiftKey && (e.key === 'C' || e.key === 'c')) { e.preventDefault(); copySelectedPath(); }
-    else if (e.key === 'Escape') { closePalette(); closeMenus(); closeConfirm(false); toggleShortcuts(false); if ($('#settings').classList.contains('on')) toggleSettings(); hideSuccessModal(); }
+    else if (e.key === 'Escape') { closePalette(); closeMenus(); closeConfirm(false); closeTypePop(); toggleShortcuts(false); if ($('#settings').classList.contains('on')) toggleSettings(); hideSuccessModal(); }
     else if (e.key === '/' && !/INPUT|TEXTAREA/.test((e.target.tagName || ''))) { e.preventDefault(); $('#filter').focus(); }
   });
   // drag & drop (best-effort; webviews may not expose full path)
@@ -1099,16 +1104,19 @@ window.addEventListener('unhandledrejection', e => {
   try { logLine('err', 'async error: ' + ((e.reason && (e.reason.message || e.reason)) || 'unknown')); } catch (_) {}
 });
 function boot() {
-  loadSettings(); saveSettings(); bindAll(); renderRecent(); applyTheme(S.settings.theme); applyPanelVisibility(); prefillProfileInputs();
+  loadSettings(); saveSettings(); bindAll(); renderRecent(); applyTheme(S.settings.theme); applyPanelVisibility();
   S.tabs = [{ id: 'welcome', kind: 'welcome', title: 'Welcome' }];
   activateTab('welcome');
   requestAnimationFrame(fxTick);
   logLine('info', 'NexaResource IDE v3.2.0 ready. Open a Qt binary to begin.');
-  rpc('about_info').then(a => { if (a && a.version) $('#aboutVer').textContent = 'v' + a.version + ' · ' + (a.build || 'glass-mono') + ' build'; }).catch(() => {});
   let bridgeAttempt = 0;
   (function checkBridge() {
     const bridge = window.pywebview && window.pywebview.api;
-    if (bridge) { logLine('ok', 'Backend bridge connected (pywebview).'); return; }
+    if (bridge) {
+      logLine('ok', 'Backend bridge connected (pywebview).');
+      rpc('about_info').then(a => { if (a && a.version) $('#aboutVer').textContent = 'v' + a.version + ' · ' + (a.build || 'glass-mono') + ' build'; }).catch(() => {});
+      return;
+    }
     if (++bridgeAttempt > 50) { logLine('err', 'Backend bridge MISSING — this build cannot talk to Python.'); toast('Backend bridge missing — see Output'); return; }
     setTimeout(checkBridge, 120);
   })();
