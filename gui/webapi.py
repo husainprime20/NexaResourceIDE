@@ -106,7 +106,7 @@ class Api:
             self._scan = {'running': True, 'done': False, 'progress': 2,
                           'msg': 'Opening binary…', 'error': None,
                           'fileName': os.path.basename(path) if path else None,
-                          'filePath': path, 'pools': []}
+                          'filePath': path, 'pools': [], 'arch': None}
             self._extract_done = None
 
     def _file_info(self, pool_index, file_index):
@@ -239,8 +239,16 @@ class Api:
                 self._scan.update(progress=18, msg='Reading binary…')
             with open(path, 'rb') as fh:
                 self._data = fh.read()
+            arch = 'unknown'
+            try:
+                import pefile
+                pe = pefile.PE(path, fast_load=True)
+                arch = {0x14c: 'x86', 0x8664: 'x64', 0xaa64: 'arm64', 0x1c0: 'arm', 0x200: 'ia64'}.get(
+                    pe.FILE_HEADER.Machine, hex(pe.FILE_HEADER.Machine))
+            except Exception:
+                arch = 'unknown'
             with self._lock:
-                self._scan.update(progress=38, msg='Scanning for Qt resource pools…')
+                self._scan.update(progress=38, msg='Scanning for Qt resource pools…', arch=arch)
             self._log('info', 'Scanning for registered qres pools (v1/v2/v3)…')
             pools = qt_resources.scan_resources(path)
             with self._lock:
@@ -397,6 +405,183 @@ class Api:
             return {'path': None, 'error': str(exc)}
         self._log('ok', f'Saved a copy → {target}')
         return {'path': target}
+
+    # ── about / live presence ───────────────────────────────────────
+    def about_info(self):
+        return {
+            'name': APP_NAME,
+            'version': APP_VERSION,
+            'tagline': 'Qt Resource Workbench — Decompile · Inspect · Rebuild',
+            'engine': 'pywebview + Edge WebView2',
+            'build': 'glass-mono',
+            'credits': 'husainprime20',
+            'repo': 'github.com/husainprime20/NexaResourceIDE',
+        }
+
+    def strip_aot(self):
+        """
+        Invalidate embedded QV4 bytecode units in the loaded binary, in place.
+
+        Always writes a `.bak` next to the binary first (once per file). The
+        caller (UI) is expected to confirm with the user before invoking this.
+        Returns a JSON-serialisable report.
+        """
+        if not HAVE_CORE:
+            return {'ok': False, 'error': 'core modules failed to import'}
+        path = self._path
+        if not path:
+            return {'ok': False, 'error': 'Open a binary first'}
+        if not os.path.exists(path):
+            return {'ok': False, 'error': 'File no longer exists: ' + path}
+        try:
+            with open(path, 'rb') as fh:
+                data = bytearray(fh.read())
+        except OSError as exc:
+            return {'ok': False, 'error': f'Cannot read {path}: {exc}'}
+
+        try:
+            backup = path + '.bak'
+            if not os.path.exists(backup):
+                import shutil
+                shutil.copy2(path, backup)
+            invalidated = qt_resources.invalidate_qv4_units(data)
+            with open(path, 'wb') as fh:
+                fh.write(bytes(data))
+        except Exception as exc:
+            traceback.print_exc()
+            return {'ok': False, 'error': f'Strip failed: {exc}'}
+
+        self._data = bytes(data)
+        if invalidated:
+            self._log('ok', f'Strip AOT: invalidated {invalidated} QV4 unit(s) in {os.path.basename(path)} (backup: {os.path.basename(backup)})')
+            self._log('info', 'Qt will recompile the QML from source on next launch — edits now take effect at runtime')
+        else:
+            self._log('info', f'Strip AOT: no live QV4 units found in {os.path.basename(path)} — nothing to invalidate')
+        return {'ok': True, 'invalidated': int(invalidated), 'backup': backup}
+
+    def live_profile(self, discord_id=None, github=None, yt_handle=None, yt_key=None):
+        """
+        Fetch live presence/info for the three linked profiles. Never raises:
+        every service reports its own ok/error so the About page renders
+        partially offline. Runs in one js_api call from the frontend.
+        """
+        import json as _json
+        import urllib.request
+        import urllib.error
+
+        def _get(url, headers=None, timeout=6.0):
+            req = urllib.request.Request(url, headers=headers or {})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return _json.loads(resp.read().decode('utf-8', errors='replace'))
+
+        ua = {'User-Agent': f'NexaResourceIDE/{APP_VERSION} (+github.com/husainprime20)'}
+        out = {'fetchedAt': int(time.time()), 'discord': None, 'github': None, 'youtube': None}
+
+        # ── Discord via Lanyard (https://lanyard.rest) ──
+        did = (discord_id or '').strip()
+        if not did.isdigit():
+            out['discord'] = {'ok': False, 'error': 'no-id',
+                              'message': 'Enter a Discord user ID (developer mode → right-click → Copy User ID)'}
+        else:
+            try:
+                body = _get(f'https://api.lanyard.rest/v1/users/{did}', ua)
+                if body.get('success') and isinstance(body.get('data'), dict):
+                    d = body['data']
+                    user = d.get('discord_user') or {}
+                    avatar = user.get('avatar')
+                    out['discord'] = {
+                        'ok': True,
+                        'id': did,
+                        'username': user.get('username') or '',
+                        'globalName': user.get('global_name') or user.get('username') or 'Discord user',
+                        'avatarUrl': (f'https://cdn.discordapp.com/avatars/{did}/{avatar}.png?size=128'
+                                      if avatar else None),
+                        'status': (d.get('discord_status') or 'offline').lower(),
+                        'activities': [
+                            {'name': a.get('name') or '', 'details': a.get('details') or '',
+                             'state': a.get('state') or '', 'type': int(a.get('type') or 0)}
+                            for a in (d.get('activities') or [])[:3]
+                        ],
+                    }
+                else:
+                    err = (body.get('error') or {})
+                    out['discord'] = {'ok': False, 'error': str(err.get('code') or 'unknown'),
+                                      'message': 'Not broadcasting via Lanyard — join discord.gg/lanyard once to go live'}
+            except urllib.error.HTTPError as exc:
+                out['discord'] = {'ok': False, 'error': f'http-{exc.code}', 'message': f'Lanyard returned HTTP {exc.code}'}
+            except Exception as exc:
+                out['discord'] = {'ok': False, 'error': 'offline', 'message': f'Could not reach Lanyard ({exc.__class__.__name__})'}
+
+        # ── GitHub public profile ──
+        gh = (github or '').strip().lstrip('@')
+        if not gh:
+            out['github'] = {'ok': False, 'error': 'no-user', 'message': 'Enter a GitHub username'}
+        else:
+            try:
+                body = _get(f'https://api.github.com/users/{gh}', {**ua, 'Accept': 'application/vnd.github+json'})
+                out['github'] = {
+                    'ok': True,
+                    'login': body.get('login') or gh,
+                    'name': body.get('name') or body.get('login') or gh,
+                    'avatarUrl': body.get('avatar_url'),
+                    'bio': body.get('bio') or '',
+                    'publicRepos': int(body.get('public_repos') or 0),
+                    'followers': int(body.get('followers') or 0),
+                    'htmlUrl': body.get('html_url') or f'https://github.com/{gh}',
+                }
+            except urllib.error.HTTPError as exc:
+                out['github'] = {'ok': False, 'error': f'http-{exc.code}',
+                                 'message': f'GitHub returned HTTP {exc.code}' + (' — rate limited, try again later' if exc.code == 403 else '')}
+            except Exception as exc:
+                out['github'] = {'ok': False, 'error': 'offline', 'message': f'Could not reach GitHub ({exc.__class__.__name__})'}
+
+        # ── YouTube channel ──
+        handle = (yt_handle or '').strip()
+        if handle and not handle.startswith('@'):
+            handle = '@' + handle
+        key = (yt_key or '').strip()
+        if not handle:
+            out['youtube'] = {'ok': False, 'error': 'no-handle', 'message': 'Enter a YouTube @handle'}
+        elif not key:
+            out['youtube'] = {'ok': False, 'error': 'no-key',
+                              'message': 'Add a YouTube Data API key for live stats — the channel still links below',
+                              'handle': handle, 'channelUrl': f'https://www.youtube.com/{handle}'}
+        else:
+            try:
+                import urllib.parse
+                q = urllib.parse.quote(handle.lstrip('@'), safe='')
+                body = _get(f'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&forHandle=@{q}&key={urllib.parse.quote(key, safe="")}', ua)
+                items = body.get('items') or []
+                if not items:
+                    out['youtube'] = {'ok': False, 'error': 'not-found',
+                                      'message': f'No channel found for {handle}',
+                                      'handle': handle, 'channelUrl': f'https://www.youtube.com/{handle}'}
+                else:
+                    it = items[0]
+                    sn = it.get('snippet') or {}
+                    st = it.get('statistics') or {}
+                    thumbs = (sn.get('thumbnails') or {})
+                    thumb = (thumbs.get('medium') or thumbs.get('default') or {}).get('url')
+                    out['youtube'] = {
+                        'ok': True,
+                        'title': sn.get('title') or handle,
+                        'description': (sn.get('description') or '')[:180],
+                        'avatarUrl': thumb,
+                        'subscribers': int(st['subscriberCount']) if str(st.get('subscriberCount', '')).isdigit() else None,
+                        'videos': int(st['videoCount']) if str(st.get('videoCount', '')).isdigit() else None,
+                        'handle': handle,
+                        'channelUrl': f'https://www.youtube.com/{handle}',
+                    }
+            except urllib.error.HTTPError as exc:
+                out['youtube'] = {'ok': False, 'error': f'http-{exc.code}',
+                                  'message': f'YouTube API returned HTTP {exc.code} — check the API key',
+                                  'handle': handle, 'channelUrl': f'https://www.youtube.com/{handle}'}
+            except Exception as exc:
+                out['youtube'] = {'ok': False, 'error': 'offline',
+                                  'message': f'Could not reach YouTube ({exc.__class__.__name__})',
+                                  'handle': handle, 'channelUrl': f'https://www.youtube.com/{handle}'}
+
+        return out
 
     # ── window chrome ──────────────────────────────────────────────
     def win_minimize(self):

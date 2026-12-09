@@ -10,7 +10,8 @@ const S = {
   selFile: -1,         // index into files
   tabs: [],            // {id, kind, title, cache}
   activeTab: 'welcome',
-  settings: { rain: true, bands: true, comet: false, spot: true, motion: false },
+  settings: { rain: true, bands: true, comet: false, spot: true, motion: false,
+              theme: 'mono', showExplorer: true, showInspector: true, showDock: true },
   scanRunning: false,
   extracting: false,
   recent: [],
@@ -77,6 +78,25 @@ function saveSettings() {
   $('#setMotion').classList.toggle('on', S.settings.motion);
   $('#panel').style.opacity = S.settings.bands ? .55 : 0;
 }
+
+const THEME_NAMES = { mono: 'Mono Glass', graphite: 'Graphite', midnight: 'Midnight' };
+const THEME_CMD = { themeMono: 'mono', themeGraphite: 'graphite', themeMidnight: 'midnight' };
+function applyTheme(name) {
+  S.settings.theme = THEME_NAMES[name] ? name : 'mono';
+  document.body.dataset.theme = S.settings.theme;
+  try { localStorage.setItem(SET_KEY, JSON.stringify(S.settings)); } catch (_) {}
+  $$('[data-cmd^="theme"]').forEach(b => b.classList.toggle('on', THEME_CMD[b.dataset.cmd] === S.settings.theme));
+  logLine('info', 'Theme — ' + THEME_NAMES[S.settings.theme]);
+}
+const PANEL_CMD = { toggleExplorer: 'showExplorer', toggleInspector: 'showInspector', toggleDock: 'showDock' };
+function applyPanelVisibility() {
+  document.body.classList.toggle('hide-explorer', !S.settings.showExplorer);
+  document.body.classList.toggle('hide-inspector', !S.settings.showInspector);
+  document.body.classList.toggle('hide-dock', !S.settings.showDock);
+  Object.keys(PANEL_CMD).forEach(cmd => $$(`[data-cmd="${cmd}"]`).forEach(b => b.classList.toggle('on', !!S.settings[PANEL_CMD[cmd]])));
+  try { localStorage.setItem(SET_KEY, JSON.stringify(S.settings)); } catch (_) {}
+}
+function togglePanel(key) { S.settings[key] = !S.settings[key]; applyPanelVisibility(); }
 function pushRecent(name, path) {
   S.recent = [{ name, path }].concat(S.recent.filter(r => r.path !== path)).slice(0, 5);
   try { localStorage.setItem('nexaresource.recent', JSON.stringify(S.recent)); } catch (_) {}
@@ -133,23 +153,28 @@ async function pollBridge() {
     logLine('ok', `Extract All finished: ${r.extract.count} files → ${r.extract.dir}`);
   }
   const sc = r.scan || {};
-  if (sc.running) setScanning(true, sc.msg || 'Scanning…', sc.progress || 0);
+  if (sc.running) { setScanning(true, sc.msg || 'Scanning…', sc.progress || 0); $('#toolStatus').textContent = 'SCANNING…'; }
   else if (sc.done && S.scanRunning && !S.extracting) {
     clearInterval(pollTimer); pollTimer = null;
     if (sc.error) {
       setScanning(false); $('#scanDot').className = 'side-dot';
       $('#stPill').textContent = 'ERROR'; $('#stPill').className = 'st-pill busy';
+      $('#toolStatus').textContent = 'ERROR';
       logLine('err', 'Scan failed: ' + sc.error);
       toast('Scan failed — see Output');
       return;
     }
     S.pools = sc.pools || [];
     S.poolIdx = -1; S.files = []; S.selFile = -1;
+    S.binaryLoaded = true; S.arch = sc.arch || 'unknown';
     renderPools(); updateCounts(); setReady(`Loaded ${sc.fileName} — ${S.pools.length} pool(s)`);
     $('#binName').textContent = sc.fileName || 'binary';
     $('#binSub').textContent = sc.filePath || '';
     $('#binCard').classList.add('live');
     $('#stFile').textContent = sc.fileName || '—';
+    $('#tbPillText').textContent = 'NexaResource — ' + (sc.fileName || 'binary');
+    $('#toolStatus').textContent = 'READY';
+    $('#welcomeStats').textContent = `${fmtNum(totalFiles())} resources · PE ${S.arch !== 'unknown' ? S.arch : ''} · Qt`.replace('  ', ' ');
     logLine('ok', `Scan complete: ${S.pools.length} pool(s), ${fmtNum(totalFiles())} files`);
     pushRecent(sc.fileName, sc.filePath);
     if (S.pools.length) selectPool(0);
@@ -161,7 +186,7 @@ function totalFiles() { return S.pools.reduce((a, p) => a + (p.file_count || 0),
 function totalBytes() { return S.pools.reduce((a, p) => a + (p.total_size || 0), 0); }
 function updateCounts() {
   $('#poolCount').textContent = S.pools.length;
-  $('#treeCount').textContent = S.files.length;
+  $('#nodesLabel').textContent = fmtNum(S.files.length) + ' nodes';
   $('#stCounts').textContent = `${S.pools.length} pools · ${fmtNum(totalFiles())} files · ${fmtBytes(totalBytes())}`;
 }
 const SPARK = (seed) => {
@@ -201,9 +226,23 @@ const fileName = p => String(p || '').split('/').filter(Boolean).pop() || 'file'
 function buildTree() {
   const host = $('#tree'); host.innerHTML = '';
   const filter = $('#filter').value.trim().toLowerCase();
-  const items = S.files.map((f, i) => ({ f, i })).filter(({ f }) =>
-    !filter || (f.path || '').toLowerCase().includes(filter) || (f.name || '').toLowerCase().includes(filter));
-  if (filter) {
+  const kindFilter = ($('#typeFilter') && $('#typeFilter').value) || 'all';
+  const kindOfName = n => {
+    const e = (String(n || '').split('.').pop() || '').toLowerCase();
+    if (e === 'qml') return 'qml';
+    if (e === 'js' || e === 'mjs' || e === 'es6') return 'js';
+    if (['png','jpg','jpeg','gif','webp','svg','ico','bmp','tga'].includes(e)) return 'img';
+    if (['txt','md','json','xml','qrc','ui','css','html','htm','ini','cfg','conf','csv','log','yaml','yml','frag','vert','glsl'].includes(e)) return 'text';
+    return 'other';
+  };
+  const matches = f => {
+    const hay = ((f.path || '') + ' ' + (f.name || '')).toLowerCase();
+    if (filter && !hay.includes(filter)) return false;
+    if (kindFilter !== 'all' && kindOfName(f.path || f.name) !== kindFilter) return false;
+    return true;
+  };
+  const items = S.files.map((f, i) => ({ f, i })).filter(({ f }) => matches(f));
+  if (filter || kindFilter !== 'all') {
     // flat match view
     const frag = document.createDocumentFragment();
     items.slice(0, 400).forEach(({ f, i }) => frag.appendChild(treeRow(f, i, 0, false)));
@@ -215,6 +254,7 @@ function buildTree() {
   // nested tree
   const root = { dirs: new Map(), files: [] };
   S.files.forEach((f, i) => {
+    if (!matches(f)) return;
     const parts = String(f.path || f.name || 'file').split('/').filter(Boolean);
     let node = root;
     parts.slice(0, -1).forEach(seg => {
@@ -243,9 +283,9 @@ function treeRow(f, idx, depth, isDir) {
   const row = document.createElement('button');
   row.className = 'tree-row' + (isDir ? ' dir' : '');
   row.style.paddingLeft = (8 + depth * 14) + 'px';
-  if (isDir) row.innerHTML = `<span class="tw">▶</span>${DIR_ICON}<span class="nm">${esc(f.name)}</span>`;
+  if (isDir) row.innerHTML = `<span class="tw">▶</span>${DIR_ICON}<span class="nm">${esc(f.name)}</span><span class="sz"></span>`;
   else {
-    row.innerHTML = `<span class="tw"></span>${FILE_ICON}<span class="nm">${esc(fileName(f.path || f.name))}</span>`;
+    row.innerHTML = `<span class="tw"></span>${FILE_ICON}<span class="nm">${esc(fileName(f.path || f.name))}</span><span class="sz">${fmtBytes(f.size || 0)}</span>`;
     row.title = f.path || f.name;
     if (idx === S.selFile) row.classList.add('sel');
     row.addEventListener('click', () => selectFile(idx));
@@ -398,11 +438,19 @@ const COMMANDS = [
   { t: 'Open binary…', d: 'Pick a PE file with Qt resources', k: 'Ctrl+O', ico: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>', run: () => startScan(null) },
   { t: 'Rescan current binary', d: 'Re-run pool detection (F5)', k: 'F5', ico: '<path d="M21 12a9 9 0 1 1-2.6-6.3M21 3v6h-6"/>', run: () => rescan() },
   { t: 'Extract all resources', d: 'Dump every payload to a folder', k: '', ico: '<path d="M12 3v12M8 7l4-4 4 4M4 17v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>', run: () => extractAll() },
-  { t: 'Save editor a copy…', d: 'Export the active document (Ctrl+S)', k: 'Ctrl+S', ico: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>', run: () => saveEditorCopy() },
+  { t: 'Save patch as…', d: 'Export the active document (Ctrl+S)', k: 'Ctrl+S', ico: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>', run: () => saveEditorCopy() },
+  { t: 'Strip AOT (QV4)', d: 'Invalidate embedded bytecode — backup is written first', k: '', ico: '<path d="M4 7h16M4 12h16M4 17h10"/><circle cx="19" cy="17" r="2.4"/>', run: () => stripAot() },
+  { t: 'Patch into binary', d: 'Write edits back in place (F7)', k: 'F7', ico: '<path d="M14.5 4.5l5 5L9 20H4v-5z"/><path d="M12.5 6.5l5 5"/>', run: () => patchAction() },
+  { t: 'Toggle Explorer', d: 'Show / hide the file explorer (Ctrl+1)', k: 'Ctrl+1', ico: '<path d="M4 6h16M4 12h10M4 18h10"/>', run: () => togglePanel('showExplorer') },
+  { t: 'Toggle Inspector', d: 'Show / hide the inspector (Ctrl+2)', k: 'Ctrl+2', ico: '<rect x="13" y="3" width="8" height="18" rx="1.5"/><path d="M3 6h6M3 12h6M3 18h6"/>', run: () => togglePanel('showInspector') },
+  { t: 'Theme — Mono Glass', d: 'Default mono glass finish', k: '', ico: '<circle cx="12" cy="12" r="8"/>', run: () => applyTheme('mono') },
+  { t: 'Theme — Graphite', d: 'Warm neutral graphite finish', k: '', ico: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>', run: () => applyTheme('graphite') },
+  { t: 'Theme — Midnight', d: 'Deep slate midnight finish', k: '', ico: '<path d="M20 13A8 8 0 1 1 11 4a7 7 0 0 0 9 9z"/>', run: () => applyTheme('midnight') },
   { t: 'Close active tab', d: 'Close the current editor tab (Ctrl+W)', k: 'Ctrl+W', ico: '<path d="M6 6l12 12M18 6L6 18"/>', run: () => closeTab(S.activeTab) },
   { t: 'Toggle output panel', d: 'Show / hide OUTPUT & TERMINAL (Ctrl+`)', k: 'Ctrl+`', ico: '<path d="M4 5h16M4 12h16M4 19h10"/>', run: () => toggleDock() },
   { t: 'Focus filter', d: 'Filter the resource tree (Ctrl+/)', k: 'Ctrl+/', ico: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>', run: () => $('#filter').focus() },
-  { t: 'About NexaResource IDE', d: 'Version, build and feature list', k: '', ico: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 8h.01"/>', run: () => showAbout() },
+  { t: 'Keyboard shortcuts', d: 'Default keymap sheet (F1)', k: 'F1', ico: '<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M7 10h.01M12 10h.01M17 10h.01M7 14h10"/>', run: () => toggleShortcuts(true) },
+  { t: 'About NexaResource IDE', d: 'Version, live profiles & links', k: '', ico: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 8h.01"/>', run: () => openSettingsAbout() },
 ];
 let palIdx = 0;
 function openPalette() { $('#palette').classList.add('on'); $('#palette').setAttribute('aria-hidden', 'false'); $('#paletteInput').value = ''; renderPalette(''); setTimeout(() => $('#paletteInput').focus(), 30); }
@@ -461,9 +509,53 @@ async function saveEditorCopy() {
     if (r && r.path) { toast('Saved → ' + r.path); logLine('ok', 'Saved a copy → ' + r.path); }
   } catch (e) { toast(e.message); }
 }
-function showAbout() {
-  logLine('info', 'NexaResource IDE v3.1.0 — Qt resource workbench. Scans v1/v2/v3 qres pools; edits QML/JS; extracts & patches PE-embedded payloads.');
-  toast('NexaResource IDE v3.1.0');
+function requireBinaryLoaded() {
+  if ($('#binCard').classList.contains('live')) return true;
+  toast('Open a binary first');
+  return false;
+}
+async function stripAot() {
+  if (!requireBinaryLoaded()) return;
+  if (!window.confirm('Strip AOT (QV4)\n\nInvalidate embedded QV4 bytecode units so Qt recompiles your edited QML/JS at runtime.\n\nA .bak backup of the binary is written next to it first. Continue?')) return;
+  try {
+    const r = await rpc('strip_aot');
+    if (r && r.ok) {
+      const msg = `Strip AOT complete — ${r.invalidated} QV4 unit(s) invalidated`;
+      toast(msg); logLine('ok', msg + ` · backup: ${r.backup}`);
+      if (!r.invalidated) logLine('info', 'No live QV4 units found — the binary may already reference source, or was packed differently.');
+    } else {
+      toast('Strip AOT failed'); logLine('err', 'Strip AOT failed: ' + ((r && r.error) || 'unknown error'));
+    }
+  } catch (e) { toast(e.message); }
+}
+function patchAction() {
+  const msg = 'Patch (F7): the in-place PE writer is drafted and unit-tested but not enabled in this build. Use Extract… / Save Patch As… — the writer ships after review.';
+  toast(msg); logLine('info', msg);
+}
+function rebuildAction() { patchAction(); }
+function selectAllAction() {
+  const editorPage = $('#pageEditor');
+  if (editorPage && !editorPage.hidden) { $('#editArea').focus(); $('#editArea').select(); return; }
+  const rows = $$('.tree-row'); rows.forEach(r => r.classList.add('flash'));
+  setTimeout(() => rows.forEach(r => r.classList.remove('flash')), 700);
+  toast(rows.length ? `${rows.length} visible row(s) highlighted — Extract All exports everything` : 'Nothing to select yet');
+}
+function copySelectedPath() {
+  const f = S.files[S.selFile];
+  if (!f) return toast('Select a resource first');
+  try { navigator.clipboard.writeText(f.path || f.name); toast('Path copied'); } catch (_) { toast('Clipboard unavailable'); }
+}
+function toggleShortcuts(force) {
+  const sc = $('#shortcuts');
+  const on = force !== undefined ? force : !sc.classList.contains('on');
+  sc.classList.toggle('on', on);
+  sc.setAttribute('aria-hidden', String(!on));
+}
+function openSettingsAbout() {
+  const s = $('#settings');
+  if (!s.classList.contains('on')) toggleSettings(); else refreshLive();
+  const body = $('#setBody'), anchor = $('#aboutAnchor');
+  setTimeout(() => { try { anchor.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_) {} }, 60);
 }
 function toggleDock() { $('#dock').classList.toggle('collapsed'); }
 
@@ -482,7 +574,9 @@ function showSuccessModal(count, dir) {
   setTimeout(() => $('#modalDone').focus(), 120);
 }
 function mTick() {
-  const modal = $('#modal'); if (!modal.classList.contains('show')) { mRun = false; return; }
+  const modal = $('#modal');
+  if (!modal.classList.contains('show')) { mRun = false; return; }
+  const _cvs = $('#mfx'); if (!_cvs.getContext) { mRun = false; return; } if (!modal.classList.contains('show')) { mRun = false; return; }
   const cvs = $('#mfx'), g = cvs.getContext('2d');
   g.clearRect(0, 0, cvs.width, cvs.height);
   mPieces.forEach(p => { p.y += p.vy; p.x += p.vx; p.rot += p.vr; if (p.y > cvs.height + 20) { p.y = -20; p.x = Math.random() * cvs.width; }
@@ -493,6 +587,7 @@ function hideSuccessModal() { $('#modal').classList.remove('show'); $('#modal').
 
 /* ───────────────────────── ambient canvas FX ───────────────────────── */
 const fx = $('#fx'); const fctx = fx.getContext('2d');
+if (!fctx) { /* canvas unavailable — ambient FX disabled, app stays usable */ }
 let W = 0, H = 0;
 function fxResize() { W = fx.width = innerWidth; H = fx.height = innerHeight; }
 fxResize(); addEventListener('resize', fxResize);
@@ -502,6 +597,7 @@ function spawnDrop() {
   drops.push({ x: Math.random() * W, y: -12, r: .8 + Math.random() * 2.1, vy: .5 + Math.random() * 1.6, wob: Math.random() * 6.3, op: .25 + Math.random() * .4 });
 }
 function fxTick() {
+  if (!fctx) return;
   if (S.settings.motion) { fctx.clearRect(0, 0, W, H); requestAnimationFrame(fxTick); return; }
   fctx.clearRect(0, 0, W, H);
   const t = performance.now() / 1000;
@@ -571,7 +667,7 @@ async function termExec(raw) {
   const [c, ...rest] = cmd.toLowerCase().split(/\s+/);
   const arg = rest.join(' ');
   switch (c) {
-    case 'help': termLine('Commands — help · pools · resources · open · analyze · extract · clear'); break;
+    case 'help': termLine('Commands — help · pools · resources · open · analyze · extract · strip · patch · clear'); break;
     case 'pools':
       if (!S.pools.length) termLine('No pools loaded — open a binary first.');
       S.pools.forEach((p, i) => termLine(`Pool ${i + 1} [v${p.version}] — ${fmtNum(p.file_count)} files · ${fmtBytes(p.total_size)}`));
@@ -587,9 +683,169 @@ async function termExec(raw) {
     case 'open': startScan(null); break;
     case 'analyze': case 'rescan': rescan(); break;
     case 'extract': extractSelected(); break;
+    case 'strip': stripAot(); break;
+    case 'patch': patchAction(); break;
     case 'clear': $('#termLines').innerHTML = ''; break;
     default: termLine(`Unknown command: ${esc(c)} — try 'help'`, 'warn');
   }
+}
+
+
+/* ───────────────────────── about · live presence ───────────────────────── */
+const PRES_KEYS = { dcId: 'nr.discordId', ghUser: 'nr.githubUser', ytUser: 'nr.ytHandle', ytKey: 'nr.ytKey' };
+const PRES_DEFAULTS = { dcId: '1493634080921620490', ghUser: 'husainprime20', ytUser: '@husainprime20', ytKey: '' };
+function presGet(k) { try { const v = localStorage.getItem(PRES_KEYS[k]); return v === null || v === undefined ? PRES_DEFAULTS[k] : v; } catch (_) { return PRES_DEFAULTS[k]; } }
+function presSet(k, v) { try { localStorage.setItem(PRES_KEYS[k], v); } catch (_) {} }
+const fmtCompact = n => { n = Number(n) || 0; if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M'; if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K'; return String(n); };
+const STATUS_TXT = { online: 'Online', idle: 'Idle', dnd: 'Do not disturb', offline: 'Offline' };
+const ACT_VERB = { 0: 'Playing', 1: 'Streaming', 2: 'Listening to', 3: 'Watching', 5: 'Competing in' };
+function setImgOrMonogram(imgId, monogramId, url) {
+  const img = document.getElementById(imgId), mono = document.getElementById(monogramId);
+  if (url) {
+    img.hidden = false; mono.hidden = true;
+    img.onerror = () => { img.hidden = true; mono.hidden = false; };
+    if (img.src !== url) img.src = url;
+  } else { img.hidden = true; mono.hidden = false; }
+}
+function renderDiscord(d) {
+  const name = $('#dcName'), handle = $('#dcHandle'), act = $('#dcActivity'), st = $('#dcStatus'), hint = $('#dcHint');
+  const id = presGet('dcId');
+  if (!d || !d.ok) {
+    name.textContent = 'Discord';
+    handle.textContent = id ? '@user ' + id.slice(-4) : '@unknown';
+    act.textContent = (d && d.message) || 'Presence unavailable';
+    st.className = 'lc-status offline'; st.title = 'offline';
+    setImgOrMonogram('dcAva', 'dcMonogram', null);
+    if (d && d.error === 'user_not_monitored' || (d && d.error) === 'not-monitored') hint.innerHTML = 'Join <b>discord.gg/lanyard</b> once and this card goes live — real-time status, activity and avatar.';
+    return;
+  }
+  name.textContent = d.globalName || 'Discord';
+  handle.textContent = '@' + (d.username || 'user');
+  const status = (d.status || 'offline').toLowerCase();
+  st.className = 'lc-status ' + status; st.title = STATUS_TXT[status] || status;
+  setImgOrMonogram('dcAva', 'dcMonogram', d.avatarUrl);
+  const act0 = (d.activities || []).find(a => a && a.name);
+  if (act0) act.textContent = (ACT_VERB[act0.type] || 'Activity') + ' ' + act0.name + (act0.details ? ' — ' + act0.details : '');
+  else act.textContent = STATUS_TXT[status] + (status === 'offline' ? ' — appearances hidden' : ' — no current activity');
+}
+function renderGithub(g) {
+  const name = $('#ghName'), handle = $('#ghHandle'), stats = $('#ghStats');
+  const user = presGet('ghUser');
+  handle.textContent = '@' + user.replace(/^@/, '');
+  if (!g || !g.ok) {
+    name.textContent = 'GitHub';
+    stats.textContent = (g && g.message) || 'Profile unavailable';
+    setImgOrMonogram('ghAva', 'ghMonogram', null);
+    return;
+  }
+  name.textContent = g.name || g.login;
+  handle.textContent = '@' + g.login;
+  stats.textContent = `${fmtCompact(g.publicRepos)} public repos · ${fmtCompact(g.followers)} followers`;
+  setImgOrMonogram('ghAva', 'ghMonogram', g.avatarUrl);
+}
+function renderYoutube(y) {
+  const name = $('#ytName'), handle = $('#ytHandle'), stats = $('#ytStats'), hint = $('#ytHint');
+  const h = presGet('ytUser') || '@husainprime20';
+  handle.textContent = h.startsWith('@') ? h : '@' + h;
+  if (!y || !y.ok) {
+    name.textContent = 'YouTube';
+    if (y && y.error === 'no-key') {
+      stats.textContent = 'Channel linked — add an API key for live stats';
+    } else {
+      stats.textContent = (y && y.message) || 'Channel unavailable';
+    }
+    setImgOrMonogram('ytAva', 'ytMonogram', null);
+    return;
+  }
+  name.textContent = y.title || 'YouTube';
+  handle.textContent = y.handle || handle.textContent;
+  const subs = y.subscribers !== null && y.subscribers !== undefined ? fmtCompact(y.subscribers) + ' subscribers' : 'subscriber count hidden';
+  const vids = y.videos !== null && y.videos !== undefined ? fmtCompact(y.videos) + ' videos' : '';
+  stats.textContent = [subs, vids].filter(Boolean).join(' · ');
+  setImgOrMonogram('ytAva', 'ytMonogram', y.avatarUrl);
+}
+async function refreshLive() {
+  try {
+    const r = await rpc('live_profile', presGet('dcId'), presGet('ghUser'), presGet('ytUser'), presGet('ytKey'));
+    renderDiscord(r.discord); renderGithub(r.github); renderYoutube(r.youtube);
+  } catch (e) {
+    $('#dcActivity').textContent = 'Bridge unreachable for presence';
+    $('#ghStats').textContent = 'Bridge unreachable';
+    $('#ytStats').textContent = 'Bridge unreachable';
+  }
+}
+const copyText = async (text, okMsg) => {
+  try { await navigator.clipboard.writeText(text); toast(okMsg || 'Copied'); }
+  catch (_) { toast('Clipboard unavailable'); }
+};
+function bindAbout() {
+  $('#dcApply').addEventListener('click', () => { presSet('dcId', $('#dcId').value.trim()); refreshLive(); });
+  $('#ghApply').addEventListener('click', () => { presSet('ghUser', $('#ghUser').value.trim().replace(/^@/, '')); refreshLive(); });
+  $('#ytApply').addEventListener('click', () => { presSet('ytUser', $('#ytUser').value.trim()); presSet('ytKey', $('#ytKey').value.trim()); refreshLive(); });
+  $('#dcRefresh').addEventListener('click', refreshLive);
+  $('#ghCopy').addEventListener('click', () => copyText('https://github.com/' + presGet('ghUser').replace(/^@/, ''), 'GitHub link copied'));
+  $('#ytCopy').addEventListener('click', () => { const h = presGet('ytUser'); copyText('https://www.youtube.com/' + (h.startsWith('@') ? h : '@' + h), 'YouTube link copied'); });
+  $('#aboutRepo').addEventListener('click', () => copyText('https://github.com/husainprime20/NexaResourceIDE', 'Repository URL copied'));
+}
+function prefillProfileInputs() {
+  $('#dcId').value = presGet('dcId');
+  $('#ghUser').value = presGet('ghUser');
+  $('#ytUser').value = presGet('ytUser');
+  $('#ytKey').value = presGet('ytKey');
+}
+let liveTimer = null;
+function toggleSettingsLive(on) {
+  clearInterval(liveTimer); liveTimer = null;
+  if (on) { refreshLive(); liveTimer = setInterval(refreshLive, 45000); }
+}
+
+/* ───────────────────────── menus ───────────────────────── */
+let openMenuId = null;
+function closeMenus() {
+  $$('.menu-pop.on').forEach(p => p.classList.remove('on'));
+  $$('.menu-btn.on').forEach(b => b.classList.remove('on'));
+  openMenuId = null;
+}
+function openMenu(btn) {
+  closeMenus();
+  const pop = document.getElementById(btn.dataset.menu);
+  if (!pop) return;
+  pop.classList.add('on'); btn.classList.add('on'); openMenuId = pop.id;
+}
+const MENU_CMDS = {
+  open: () => startScan(null),
+  extractAll: () => extractAll(),
+  savePatchAs: () => saveEditorCopy(),
+  exit: () => rpc('win_close').catch(() => {}),
+  copyPath: () => copySelectedPath(),
+  selectAll: () => selectAllAction(),
+  focusFilter: () => $('#filter').focus(),
+  toggleExplorer: () => togglePanel('showExplorer'),
+  toggleInspector: () => togglePanel('showInspector'),
+  toggleDock: () => togglePanel('showDock'),
+  themeMono: () => applyTheme('mono'),
+  themeGraphite: () => applyTheme('graphite'),
+  themeMidnight: () => applyTheme('midnight'),
+  stripAot: () => stripAot(),
+  patch: () => patchAction(),
+  rebuild: () => rebuildAction(),
+  shortcuts: () => toggleShortcuts(true),
+  about: () => openSettingsAbout(),
+};
+function runMenuCmd(cmd) { const fn = MENU_CMDS[cmd]; if (fn) fn(); }
+function bindMenus() {
+  $$('.menu-btn').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const pop = document.getElementById(btn.dataset.menu);
+      if (pop && pop.classList.contains('on')) { closeMenus(); return; }
+      openMenu(btn);
+    });
+    btn.addEventListener('mouseenter', () => { if (openMenuId && document.getElementById(openMenuId) !== document.getElementById(btn.dataset.menu)) openMenu(btn); });
+  });
+  document.addEventListener('click', closeMenus);
+  $$('.menu-pop .mi[data-cmd]').forEach(item => item.addEventListener('click', () => { const cmd = item.dataset.cmd; closeMenus(); runMenuCmd(cmd); }));
+  $('#menuPaletteHint').addEventListener('click', openPalette);
 }
 
 /* ───────────────────────── window chrome ───────────────────────── */
@@ -603,6 +859,7 @@ function toggleSettings() {
   const on = !$('#settings').classList.contains('on');
   $('#settings').classList.toggle('on', on); $('#scrim').classList.toggle('on', on);
   $('#settings').setAttribute('aria-hidden', String(!on));
+  toggleSettingsLive(on);
 }
 function bindSettings() {
   const bind = (id, key, fn) => $(id).addEventListener('click', () => { S.settings[key] = !S.settings[key]; saveSettings(); if (fn) fn(S.settings[key]); });
@@ -615,15 +872,14 @@ function bindSettings() {
 /* ───────────────────────── boot ───────────────────────── */
 function bindAll() {
   $('#heroOpen').addEventListener('click', () => startScan(null));
-  $('#heroPalette').addEventListener('click', openPalette);
   $('#binBrowse').addEventListener('click', () => startScan(null));
   $('#poolOpenBtn').addEventListener('click', () => startScan(null));
   $('#filter').addEventListener('input', buildTree);
+  $('#typeFilter').addEventListener('change', buildTree);
   $('#actOpen').addEventListener('click', openSelected);
   $('#actExtract').addEventListener('click', extractSelected);
-  const copyPath = () => { const f = S.files[S.selFile]; if (f) { try { navigator.clipboard.writeText(f.path || f.name); toast('Path copied'); } catch (_) {} } };
-  $('#actCopy').addEventListener('click', copyPath);
-  $('#inspCopy').addEventListener('click', copyPath);
+  $('#actCopy').addEventListener('click', copySelectedPath);
+  $('#inspCopy').addEventListener('click', copySelectedPath);
   $('#editSave').addEventListener('click', saveEditorCopy);
   $('#editArea').addEventListener('input', highlightNow);
   $('#editArea').addEventListener('scroll', () => { $('#hlLayer').scrollTop = $('#editArea').scrollTop; $('#hlLayer').scrollLeft = $('#editArea').scrollLeft; });
@@ -644,9 +900,18 @@ function bindAll() {
     else if (e.key === 'Escape') closePalette();
   });
   $('#palette').addEventListener('click', e => { if (e.target.id === 'palette') closePalette(); });
+  $('#toolOpen').addEventListener('click', () => startScan(null));
+  $('#toolRescan').addEventListener('click', () => rescan());
+  $('#toolSearch').addEventListener('click', () => $('#filter').focus());
+  $('#toolExtract').addEventListener('click', () => extractAll());
+  $('#toolSave').addEventListener('click', () => saveEditorCopy());
+  $('#toolStrip').addEventListener('click', () => stripAot());
+  $('#toolPatch').addEventListener('click', () => patchAction());
+  $('#shortcutsClose').addEventListener('click', () => toggleShortcuts(false));
+  $('#shortcuts').addEventListener('click', e => { if (e.target.id === 'shortcuts') toggleShortcuts(false); });
   $('#modalDone').addEventListener('click', hideSuccessModal);
   $('#scrim');
-  bindChrome(); bindSettings();
+  bindChrome(); bindSettings(); bindAbout(); bindMenus();
   // tree double-click to open (selects the row first, like a native tree)
   $('#tree').addEventListener('dblclick', e => {
     const row = e.target.closest('.tree-row:not(.dir)');
@@ -666,7 +931,12 @@ function bindAll() {
     else if (mod && e.key === '/') { e.preventDefault(); $('#filter').focus(); }
     else if (mod && (e.key === 'f' || e.key === 'F')) { e.preventDefault(); $('#filter').focus(); }
     else if (e.key === 'F5') { e.preventDefault(); rescan(); }
-    else if (e.key === 'Escape') { closePalette(); if ($('#settings').classList.contains('on')) toggleSettings(); hideSuccessModal(); }
+    else if (e.key === 'F7') { e.preventDefault(); patchAction(); }
+    else if (e.key === 'F1') { e.preventDefault(); toggleShortcuts(true); }
+    else if (mod && e.key === '1') { e.preventDefault(); togglePanel('showExplorer'); }
+    else if (mod && e.key === '2') { e.preventDefault(); togglePanel('showInspector'); }
+    else if (mod && e.shiftKey && (e.key === 'C' || e.key === 'c')) { e.preventDefault(); copySelectedPath(); }
+    else if (e.key === 'Escape') { closePalette(); closeMenus(); toggleShortcuts(false); if ($('#settings').classList.contains('on')) toggleSettings(); hideSuccessModal(); }
     else if (e.key === '/' && !/INPUT|TEXTAREA/.test((e.target.tagName || ''))) { e.preventDefault(); $('#filter').focus(); }
   });
   // drag & drop (best-effort; webviews may not expose full path)
@@ -684,7 +954,7 @@ window.addEventListener('unhandledrejection', e => {
   try { logLine('err', 'async error: ' + ((e.reason && (e.reason.message || e.reason)) || 'unknown')); } catch (_) {}
 });
 function boot() {
-  loadSettings(); saveSettings(); bindAll(); renderRecent();
+  loadSettings(); saveSettings(); bindAll(); renderRecent(); applyTheme(S.settings.theme); applyPanelVisibility(); prefillProfileInputs();
   S.tabs = [{ id: 'welcome', kind: 'welcome', title: 'Welcome' }];
   activateTab('welcome');
   requestAnimationFrame(fxTick);

@@ -7,7 +7,7 @@
 <link rel="icon" href="icon.png">
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body data-theme="mono">
 <canvas id="fx"></canvas>
 <div id="panel"></div>
 <div id="cdot"></div>
@@ -22,6 +22,7 @@
     <span class="tb-word"><b>NexaResource</b><i>Qt Resource Workbench</i></span>
     <span class="tb-ver">v3.1.0</span>
   </div>
+  <div class="tb-pill" id="tbPill"><span class="tb-pill-dot"></span><span id="tbPillText">NexaResource IDE — no binary</span></div>
   <div class="tb-btns">
     <button class="tb-btn" id="tbSettings" title="Settings" aria-label="Settings">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -31,6 +32,73 @@
     <button class="tb-btn tb-close" id="tbClose" title="Close" aria-label="Close"><svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
   </div>
 </header>
+
+<!-- ── Menu bar ────────────────────────────────────────────────── -->
+<nav id="menubar" aria-label="Application menu">
+  <div class="menu"><button class="menu-btn" data-menu="mFile">File</button>
+    <div class="menu-pop" id="mFile" role="menu">
+      <button class="mi" data-cmd="open"><span>Open binary…</span><kbd>Ctrl+O</kbd></button>
+      <button class="mi" data-cmd="extractAll"><span>Extract All…</span><kbd></kbd></button>
+      <button class="mi" data-cmd="savePatchAs"><span>Save Patch As…</span><kbd>Ctrl+S</kbd></button>
+      <div class="mi-sep"></div>
+      <button class="mi" data-cmd="exit"><span>Exit</span><kbd>Alt+F4</kbd></button>
+    </div>
+  </div>
+  <div class="menu"><button class="menu-btn" data-menu="mEdit">Edit</button>
+    <div class="menu-pop" id="mEdit" role="menu">
+      <button class="mi" data-cmd="copyPath"><span>Copy Path</span><kbd>Ctrl+Shift+C</kbd></button>
+      <button class="mi" data-cmd="selectAll"><span>Select All</span><kbd>Ctrl+A</kbd></button>
+      <div class="mi-sep"></div>
+      <button class="mi" data-cmd="focusFilter"><span>Filter resources…</span><kbd>Ctrl+F</kbd></button>
+    </div>
+  </div>
+  <div class="menu"><button class="menu-btn" data-menu="mView">View</button>
+    <div class="menu-pop" id="mView" role="menu">
+      <button class="mi mi-check on" data-cmd="toggleExplorer"><span><i class="mi-dot"></i>Explorer</span><kbd>Ctrl+1</kbd></button>
+      <button class="mi mi-check on" data-cmd="toggleInspector"><span><i class="mi-dot"></i>Inspector</span><kbd>Ctrl+2</kbd></button>
+      <button class="mi mi-check on" data-cmd="toggleDock"><span><i class="mi-dot"></i>Output / Terminal</span><kbd>Ctrl+`</kbd></button>
+    </div>
+  </div>
+  <div class="menu"><button class="menu-btn" data-menu="mThemes">Themes</button>
+    <div class="menu-pop" id="mThemes" role="menu">
+      <button class="mi mi-check on" data-cmd="themeMono"><span><i class="mi-dot"></i>Mono Glass</span><kbd>default</kbd></button>
+      <button class="mi mi-check" data-cmd="themeGraphite"><span><i class="mi-dot"></i>Graphite</span><kbd></kbd></button>
+      <button class="mi mi-check" data-cmd="themeMidnight"><span><i class="mi-dot"></i>Midnight</span><kbd></kbd></button>
+    </div>
+  </div>
+  <div class="menu"><button class="menu-btn" data-menu="mTools">Tools</button>
+    <div class="menu-pop" id="mTools" role="menu">
+      <button class="mi" data-cmd="stripAot"><span>Strip AOT (QV4)</span><kbd></kbd></button>
+      <div class="mi-sep"></div>
+      <button class="mi" data-cmd="patch"><span>Patch</span><kbd>F7</kbd></button>
+      <button class="mi" data-cmd="rebuild"><span>Rebuild</span><kbd></kbd></button>
+    </div>
+  </div>
+  <div class="menu"><button class="menu-btn" data-menu="mHelp">Help</button>
+    <div class="menu-pop" id="mHelp" role="menu">
+      <button class="mi" data-cmd="shortcuts"><span>Keyboard shortcuts</span><kbd>F1</kbd></button>
+      <div class="mi-sep"></div>
+      <button class="mi" data-cmd="about"><span>About NexaResource</span><kbd></kbd></button>
+    </div>
+  </div>
+  <span class="menu-spacer"></span>
+  <button class="menu-hint" id="menuPaletteHint" title="Open the command palette"><kbd>Ctrl</kbd>+<kbd>K</kbd> command palette</button>
+</nav>
+
+<!-- ── Toolbar ─────────────────────────────────────────────────── -->
+<div id="toolbar" role="toolbar" aria-label="Main toolbar">
+  <button class="tool-btn" id="toolOpen" title="Open binary (Ctrl+O)"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
+  <button class="tool-btn" id="toolRescan" title="Analyze / re-scan (F5)"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.3M21 3v6h-6"/></svg></button>
+  <button class="tool-btn" id="toolSearch" title="Filter resources (Ctrl+F)"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
+  <span class="tool-sep"></span>
+  <button class="tool-btn" id="toolExtract" title="Extract all resources to a folder"><svg viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M4 17v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></button>
+  <button class="tool-btn" id="toolSave" title="Save patch as… (Ctrl+S)"><svg viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg></button>
+  <span class="tool-sep"></span>
+  <button class="tool-pill" id="toolStrip" title="Invalidate embedded QV4 bytecode so Qt recompiles your QML edits (a .bak backup is written)"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/><circle cx="19" cy="17" r="2.4"/></svg>Strip AOT</button>
+  <button class="tool-pill accent" id="toolPatch" title="Patch edits back into the binary (F7) — in-place writer, a .bak backup is written first"><svg viewBox="0 0 24 24"><path d="M14.5 4.5l5 5L9 20H4v-5z"/><path d="M12.5 6.5l5 5"/></svg>Patch</button>
+  <span class="tool-spacer"></span>
+  <span class="tool-status mono" id="toolStatus">READY</span>
+</div>
 
 <main id="app">
   <!-- ── Sidebar / Explorer ─────────────────────────────────────── -->
@@ -49,6 +117,17 @@
     <div class="filter-wrap">
       <svg class="filter-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
       <input id="filter" type="text" placeholder="Filter resources…   /" autocomplete="off" spellcheck="false">
+      <div class="type-wrap">
+        <select id="typeFilter" title="Filter by resource kind" aria-label="Filter by kind">
+          <option value="all">All</option>
+          <option value="qml">QML</option>
+          <option value="js">JS</option>
+          <option value="img">Images</option>
+          <option value="text">Text</option>
+          <option value="other">Other</option>
+        </select>
+        <svg class="type-caret" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+      </div>
     </div>
 
     <div class="side-sec"><span class="sec-label">RESOURCE POOLS</span><span class="count-pill" id="poolCount">0</span></div>
@@ -60,7 +139,7 @@
       <button class="btn-mini primary" id="poolOpenBtn">Open binary</button>
     </div>
 
-    <div class="side-sec"><span class="sec-label">RESOURCE TREE</span><span class="count-pill" id="treeCount">0</span></div>
+    <div class="side-sec"><span class="sec-label">RESOURCE TREE</span><span class="nodes-label" id="nodesLabel">0 nodes</span></div>
     <div id="tree" class="tree"></div>
     <div class="empty-box" id="treeEmpty">
       <svg viewBox="0 0 24 24"><path d="M4 6h7l2 2h7a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z"/></svg>
@@ -75,22 +154,23 @@
   <section id="work" class="card">
     <div id="tabs" class="tabs"></div>
 
-    <!-- Welcome -->
+    <!-- Welcome / empty state -->
     <div class="tab-page" id="pageWelcome">
       <div class="hero">
-        <svg class="eq" viewBox="0 0 56 44" aria-hidden="true"><rect style="--n:0" x="4" y="15" width="4.6" height="14" rx="2.3"/><rect style="--n:1" x="12.5" y="6" width="4.6" height="32" rx="2.3"/><rect style="--n:2" x="21" y="11" width="4.6" height="22" rx="2.3"/><rect style="--n:3" x="29.5" y="3" width="4.6" height="38" rx="2.3"/><rect style="--n:4" x="38" y="9" width="4.6" height="26" rx="2.3"/><rect style="--n:5" x="46.5" y="5" width="4.6" height="34" rx="2.3"/></svg>
-        <h1 class="word"><b>NexaResource</b></h1>
-        <p class="tag">Decompile&nbsp;&nbsp;·&nbsp;&nbsp;Inspect&nbsp;&nbsp;·&nbsp;&nbsp;Rebuild</p>
-        <p class="sub">Open a Qt binary to unpack its embedded resource pools — QML, JS, images, SVGs —<br>browse, edit and patch them back into the executable.</p>
-        <div class="hero-cta">
-          <button class="cta primary" id="heroOpen"><span class="shim"></span><span class="cta-label">Open a Qt binary<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span></button>
-          <button class="cta ghost" id="heroPalette"><b>Ctrl</b><span class="kbd">K</span> Command palette</button>
-        </div>
-        <div class="feats">
-          <div class="feat"><svg viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 12l9 5 9-5M3 16l9 5 9-5"/></svg><b>Pool scanner</b><span>Finds v1/v2/v3 qres pools in the PE image</span></div>
-          <div class="feat"><svg viewBox="0 0 24 24"><path d="M4 6l6 6-6 6M12 18h8"/></svg><b>Live editor</b><span>QML / JS with highlighting, images &amp; hex</span></div>
-          <div class="feat"><svg viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M4 17v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg><b>Extract &amp; patch</b><span>Dump payloads or write edits back to the exe</span></div>
-        </div>
+        <svg class="hero-mark" viewBox="0 0 96 96" aria-hidden="true">
+          <defs>
+            <linearGradient id="hg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#9a9aa2"/></linearGradient>
+          </defs>
+          <path d="M48 6 84 27v42L48 90 12 69V27Z" fill="none" stroke="url(#hg)" stroke-width="4.6" stroke-linejoin="round"/>
+          <path d="M48 6v84M12 27l72 42M84 27 12 69" fill="none" stroke="url(#hg)" stroke-width="2.2" stroke-opacity=".6"/>
+          <circle cx="48" cy="48" r="7.5" fill="#f5f5f7"/>
+        </svg>
+        <div class="hero-name">NexaResource<span>IDE</span></div>
+        <div class="hero-stats" id="welcomeStats">No binary loaded · open a Qt executable to begin</div>
+        <button class="cta primary hero-open" id="heroOpen"><span class="shim"></span><span class="cta-label">Open a Qt binary<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span></button>
+        <div class="hero-hint">Double-click a <code>.qml</code> or <code>.js</code> file in the Explorer to start editing</div>
+        <div class="hero-keys"><span><b>Ctrl+O</b> Open</span><i>·</i><span><b>F5</b> Analyze</span><i>·</i><span><b>Ctrl+S</b> Save</span><i>·</i><span><b>F7</b> Rebuild</span></div>
+        <div class="hero-by">by <b>@husainprime20</b></div>
         <div class="recent" id="recentRow"></div>
       </div>
     </div>
@@ -161,7 +241,7 @@
   <div class="dock-body" id="dockOut"><div id="outLines" class="lines"></div></div>
   <div class="dock-body" id="dockTerm" hidden>
     <div id="termLines" class="lines term"></div>
-    <div class="term-row"><span class="term-prompt">nexaresource&gt;</span><input id="termInput" placeholder="help · pools · resources · open · analyze · extract · clear" autocomplete="off" spellcheck="false"></div>
+    <div class="term-row"><span class="term-prompt">nexaresource&gt;</span><input id="termInput" placeholder="help · pools · resources · open · analyze · strip · extract · clear" autocomplete="off" spellcheck="false"></div>
   </div>
 </div>
 
@@ -184,6 +264,30 @@
   </div>
 </div>
 
+<!-- ── Keyboard shortcuts modal ───────────────────────────────── -->
+<div id="shortcuts" aria-hidden="true" role="dialog" aria-label="Keyboard shortcuts">
+  <div class="sc-card">
+    <div class="set-head"><div><b>Keyboard shortcuts</b><small>NexaResource IDE — default keymap</small></div><button class="icon-btn sm" id="shortcutsClose" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <div class="sc-grid">
+      <div><kbd>Ctrl+O</kbd><span>Open binary</span></div>
+      <div><kbd>F5</kbd><span>Analyze / re-scan</span></div>
+      <div><kbd>Ctrl+S</kbd><span>Save patch as…</span></div>
+      <div><kbd>F7</kbd><span>Patch into binary</span></div>
+      <div><kbd>Ctrl+W</kbd><span>Close active tab</span></div>
+      <div><kbd>Ctrl+K</kbd><span>Command palette</span></div>
+      <div><kbd>Ctrl+F</kbd><span>Filter resources</span></div>
+      <div><kbd>Ctrl+/</kbd><span>Focus filter</span></div>
+      <div><kbd>Ctrl+Shift+C</kbd><span>Copy resource path</span></div>
+      <div><kbd>Ctrl+A</kbd><span>Select all in editor</span></div>
+      <div><kbd>Ctrl+1</kbd><span>Toggle Explorer</span></div>
+      <div><kbd>Ctrl+2</kbd><span>Toggle Inspector</span></div>
+      <div><kbd>Ctrl+`</kbd><span>Toggle Output / Terminal</span></div>
+      <div><kbd>F1</kbd><span>This shortcut sheet</span></div>
+      <div><kbd>Esc</kbd><span>Close popup / palette</span></div>
+    </div>
+  </div>
+</div>
+
 <!-- ── Extraction success modal ────────────────────────────────── -->
 <div id="modal" aria-hidden="true">
   <div class="mbg"></div>
@@ -199,17 +303,101 @@
   </div>
 </div>
 
-<!-- ── Settings popup ──────────────────────────────────────────── -->
+<!-- ── Settings popup (with About + live presence) ────────────── -->
 <div id="scrim"></div>
 <div id="settings" role="dialog" aria-label="Settings" aria-hidden="true">
-  <div class="set-head"><div><b>Settings</b><small>Glass &amp; effects</small></div><button class="icon-btn sm" id="setClose" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
-  <div class="set-body">
+  <div class="set-head"><div><b>Settings</b><small>Glass &amp; effects · About</small></div><button class="icon-btn sm" id="setClose" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+  <div class="set-body" id="setBody">
+    <div class="set-sec-label">GLASS &amp; EFFECTS</div>
     <div class="set-row" id="setRain"><span class="lb">Raindrops on glass</span><span class="trk"><i class="knob"></i></span></div>
     <div class="set-row" id="setBands"><span class="lb">Drifting light bands</span><span class="trk"><i class="knob"></i></span></div>
     <div class="set-row" id="setComet"><span class="lb">Edge comet</span><span class="trk"><i class="knob"></i></span></div>
     <div class="set-row" id="setSpot"><span class="lb">Cursor spotlight</span><span class="trk"><i class="knob"></i></span></div>
     <div class="set-row" id="setMotion"><span class="lb">Reduced motion</span><span class="trk"><i class="knob"></i></span></div>
     <div class="set-note">Reduced motion pauses the rain / bands / comet / spotlight canvas FX. The editor, tree and terminals stay fully interactive.</div>
+
+    <div class="set-divider" id="aboutAnchor"><span>ABOUT</span></div>
+
+    <div class="about-head">
+      <svg class="about-mark" viewBox="0 0 96 96" aria-hidden="true">
+        <path d="M48 6 84 27v42L48 90 12 69V27Z" fill="none" stroke="#f5f5f7" stroke-width="5" stroke-linejoin="round"/>
+        <path d="M48 6v84M12 27l72 42M84 27 12 69" fill="none" stroke="#f5f5f7" stroke-width="2.4" stroke-opacity=".55"/>
+        <circle cx="48" cy="48" r="7.5" fill="#f5f5f7"/>
+      </svg>
+      <div class="about-id">
+        <b>NexaResource <span>IDE</span></b>
+        <span class="mono" id="aboutVer">v3.1.0 · glass-mono build</span>
+        <span class="about-tag">Decompile · Inspect · Rebuild — the Qt resource workbench</span>
+      </div>
+    </div>
+
+    <div class="link-cards">
+      <!-- Discord -->
+      <div class="link-card" id="dcCard">
+        <div class="lc-ava">
+          <img id="dcAva" alt="Discord avatar" hidden>
+          <span class="lc-monogram" id="dcMonogram">N</span>
+          <span class="lc-status offline" id="dcStatus" title="offline"></span>
+        </div>
+        <div class="lc-meta">
+          <b id="dcName">Discord</b>
+          <span class="mono lc-handle" id="dcHandle">@husainprime20</span>
+          <span class="lc-sub" id="dcActivity">Connecting to Lanyard…</span>
+        </div>
+        <button class="icon-btn sm" id="dcRefresh" title="Refresh presence"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.3M21 3v6h-6"/></svg></button>
+      </div>
+      <div class="lc-config">
+        <input id="dcId" type="text" inputmode="numeric" spellcheck="false" autocomplete="off" placeholder="Discord user ID (e.g. 1493634080921620490)">
+        <button class="btn-mini primary" id="dcApply">Apply</button>
+      </div>
+      <div class="lc-hint" id="dcHint">Live via Lanyard. Join <b>discord.gg/lanyard</b> once and this card shows your real-time status &amp; activity.</div>
+
+      <!-- GitHub -->
+      <div class="link-card" id="ghCard">
+        <div class="lc-ava">
+          <img id="ghAva" alt="GitHub avatar" hidden>
+          <span class="lc-monogram" id="ghMonogram">G</span>
+        </div>
+        <div class="lc-meta">
+          <b id="ghName">GitHub</b>
+          <span class="mono lc-handle" id="ghHandle">@husainprime20</span>
+          <span class="lc-sub" id="ghStats">Loading profile…</span>
+        </div>
+        <button class="icon-btn sm" id="ghCopy" title="Copy profile URL"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button>
+      </div>
+      <div class="lc-config">
+        <input id="ghUser" type="text" spellcheck="false" autocomplete="off" placeholder="GitHub username">
+        <button class="btn-mini primary" id="ghApply">Apply</button>
+      </div>
+
+      <!-- YouTube -->
+      <div class="link-card" id="ytCard">
+        <div class="lc-ava yt">
+          <img id="ytAva" alt="YouTube channel" hidden>
+          <span class="lc-monogram" id="ytMonogram"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M23 12s0-4.5-.6-6.3a2.9 2.9 0 0 0-2.1-2.1C18.5 3 12 3 12 3s-6.5 0-8.3.6A2.9 2.9 0 0 0 1.6 5.7C1 7.5 1 12 1 12s0 4.5.6 6.3a2.9 2.9 0 0 0 2.1 2.1C5.5 21 12 21 12 21s6.5 0 8.3-.6a2.9 2.9 0 0 0 2.1-2.1C23 16.5 23 12 23 12z"/><path d="M10.2 9.6l4.8 2.4-4.8 2.4z" fill="currentColor" stroke="none"/></svg></span>
+        </div>
+        <div class="lc-meta">
+          <b id="ytName">YouTube</b>
+          <span class="mono lc-handle" id="ytHandle">@husainprime20</span>
+          <span class="lc-sub" id="ytStats">Loading channel…</span>
+        </div>
+        <button class="icon-btn sm" id="ytCopy" title="Copy channel URL"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button>
+      </div>
+      <div class="lc-config">
+        <input id="ytUser" type="text" spellcheck="false" autocomplete="off" placeholder="@channel-handle">
+        <button class="btn-mini primary" id="ytApply">Apply</button>
+        <input id="ytKey" type="text" spellcheck="false" autocomplete="off" placeholder="YouTube Data API key (optional — enables live stats)">
+      </div>
+      <div class="lc-hint" id="ytHint">Live subscriber / video counts need a free YouTube Data API v3 key. Without one the card still links your channel.</div>
+    </div>
+
+    <div class="about-foot">
+      <span>by <b>@husainprime20</b></span>
+      <span class="dot-sep">·</span>
+      <button class="link-inline" id="aboutRepo" title="Copy repository URL">github.com/husainprime20/NexaResourceIDE</button>
+      <span class="dot-sep">·</span>
+      <span>MIT © 2026</span>
+    </div>
   </div>
 </div>
 

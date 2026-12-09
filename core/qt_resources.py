@@ -328,10 +328,6 @@ def files_in_pool(data, sections, pool_info):
         size = read_be32(data, raw_offset)
         section = find_section_for_raw(sections, raw_offset)
 
-        # Sanity check: size should be reasonable (not ridiculously large)
-        if size > 50000000:  # 50 MB limit
-            return False
-
         if not section or not in_range(data, raw_offset + 4, size) or \
            raw_offset + 4 + size > section['raw_ptr'] + section['raw_size']:
             return False
@@ -356,14 +352,19 @@ def files_in_pool(data, sections, pool_info):
     return files
 
 
-def read_file(data, file_info, limit=50000000):
+def read_file(data, file_info, limit=None):
     """
     Read and decompress a resource file.
+
+    limit=None (default) reads any size. Pass an explicit byte cap only if you
+    want to refuse huge payloads (e.g. for UI previews).
     """
     entry_offset = file_info['entry_offset']
     flags = file_info['flags']
 
-    if limit <= 0 or not in_range(data, entry_offset, 4):
+    if limit is not None and limit <= 0:
+        return None
+    if not in_range(data, entry_offset, 4):
         return None
 
     # First 4 bytes: compressed size (or uncompressed size for uncompressed files)
@@ -373,7 +374,9 @@ def read_file(data, file_info, limit=50000000):
         # Uncompressed: compressed_size is actual size
         if not in_range(data, entry_offset + 4, compressed_size):
             return None
-        return data[entry_offset + 4:entry_offset + 4 + compressed_size] if compressed_size <= limit else None
+        if limit is not None and compressed_size > limit:
+            return None
+        return data[entry_offset + 4:entry_offset + 4 + compressed_size]
 
     # Compressed file (FLAG_FILE_COMP)
     # Format: [compressed_size: 4 bytes] [uncompressed_size: 4 bytes] [compressed data]
@@ -383,7 +386,7 @@ def read_file(data, file_info, limit=50000000):
     uncompressed_size = read_be32(data, entry_offset + 4)
     compressed_data = data[entry_offset + 8:entry_offset + 8 + compressed_size]
 
-    if uncompressed_size > limit:
+    if limit is not None and uncompressed_size > limit:
         return None
 
     # Try zstd first if available
@@ -628,87 +631,96 @@ def extract_pool_resources(file_path, pool_info, output_dir):
 def find_qv4_units(data, source_names=None, identifiers=None):
     """
     Find QV4 compiled units (qv4cdata) matching given source names/identifiers.
+    Optimized: C-speed magic search with a per-candidate validator.
     """
     matches = []
 
-    for pos in range(len(data) - 8):
-        if data[pos:pos+8] == QV4_MAGIC:
-            if not in_range(data, pos, 248):
-                continue
+    def unit_matches(pos):
+        if not in_range(data, pos, 248):
+            return False
 
-            size = read_le32(data, pos + 24)
-            qt_version = read_le32(data, pos + 12)
+        size = read_le32(data, pos + 24)
+        qt_version = read_le32(data, pos + 12)
 
-            if size < 248 or not in_range(data, pos, size):
-                continue
+        if size < 248 or not in_range(data, pos, size):
+            return False
 
-            qt_major = qt_version >> 16
-            if qt_major not in (5, 6):
-                continue
+        qt_major = qt_version >> 16
+        if qt_major not in (5, 6):
+            return False
 
-            count = read_le32(data, pos + 112)
-            table = read_le32(data, pos + 116)
-            source_idx = read_le32(data, pos + 236)
+        count = read_le32(data, pos + 112)
+        table = read_le32(data, pos + 116)
+        source_idx = read_le32(data, pos + 236)
 
-            if table < 248 or table + count * 4 > size:
-                continue
+        if table < 248 or table + count * 4 > size:
+            return False
 
-            header = 24 if qt_major == 5 else 4
+        header = 24 if qt_major == 5 else 4
 
-            match = False
+        def read_u16_string(str_offset):
+            if str_offset < header or str_offset + header >= size:
+                return None
+            name_off = pos + str_offset + ((4 if header == 24 else 0))
+            if name_off + 4 > pos + size:
+                return None
+            name_len = read_le32(data, name_off)
+            if name_len <= 0 or name_len >= 4096:
+                return None
+            raw = data[pos + str_offset + header:pos + str_offset + header + name_len * 2]
+            try:
+                return raw.decode('utf-16le')
+            except Exception:
+                return None
 
-            if source_names and source_idx < count:
-                # Read source filename
-                str_offset = read_le32(data, pos + table + source_idx * 4)
-                if str_offset >= header and str_offset + header < size:
-                    name_len = read_le32(data, pos + str_offset + (header == 24 and 4 or 0))
-                    if name_len > 0 and name_len < 4096:
-                        try:
-                            name_bytes = data[pos + str_offset + header:pos + str_offset + header + name_len * 2]
-                            path = name_bytes.decode('utf-16le').replace('\\', '/')
-                            file_name = path.split('/')[-1]
-                            for src in source_names:
-                                if file_name.lower() == src.lower():
-                                    match = True
-                                    break
-                        except:
-                            pass
+        match = False
 
-            if not match and identifiers and count < 4096:
-                # Read all strings from table
-                strings = set()
-                for i in range(count):
-                    str_offset = read_le32(data, pos + table + i * 4)
-                    if str_offset >= header and str_offset + header + 4 < size:
-                        name_len = read_le32(data, pos + str_offset + (header == 24 and 4 or 0))
-                        if name_len > 0 and name_len < 4096:
-                            try:
-                                name_bytes = data[pos + str_offset + header:pos + str_offset + header + name_len * 2]
-                                strings.add(name_bytes.decode('utf-16le'))
-                            except:
-                                pass
+        if source_names and source_idx < count:
+            str_offset = read_le32(data, pos + table + source_idx * 4)
+            path = read_u16_string(str_offset)
+            if path:
+                file_name = path.replace('\\', '/').split('/')[-1]
+                for src in source_names:
+                    if file_name.lower() == src.lower():
+                        match = True
+                        break
 
-                match = all(id in strings for id in identifiers)
+        if not match and identifiers and count < 4096:
+            strings = set()
+            for i in range(count):
+                str_offset = read_le32(data, pos + table + i * 4)
+                text = read_u16_string(str_offset)
+                if text:
+                    strings.add(text)
+            match = all(id in strings for id in identifiers)
 
-            if match:
-                matches.append(pos)
+        return match
+
+    pos = data.find(QV4_MAGIC)
+    while pos != -1:
+        if unit_matches(pos):
+            matches.append(pos)
+        pos = data.find(QV4_MAGIC, pos + 1)
 
     return matches
 
 
 def invalidate_qv4_units(data, source_names=None, identifiers=None):
     """
-    Invalidate QV4 units by setting version field to 0.
-    Returns number of units invalidated.
+    Invalidate QV4 units in place by zeroing their version field.
+
+    `data` must be a writable bytearray (the whole PE image). Returns the
+    number of units invalidated. Raises TypeError on immutable bytes so a
+    no-op can never be mistaken for a successful strip.
     """
+    if not isinstance(data, (bytearray, memoryview)):
+        raise TypeError('invalidate_qv4_units requires a writable bytearray — pass the PE image as one')
+
     changed = 0
     matches = find_qv4_units(data, source_names, identifiers)
 
     for pos in matches:
         if read_le32(data, pos + 8) != 0:
-            # Convert to mutable if needed
-            if isinstance(data, bytes):
-                data = bytearray(data)
             write_le32(data, pos + 8, 0)
             changed += 1
 
