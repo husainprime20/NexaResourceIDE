@@ -656,6 +656,9 @@ def find_qv4_units(data, source_names=None, identifiers=None):
         if table < 248 or table + count * 4 > size:
             return False
 
+        if not source_names and not identifiers:
+            return True  # structurally valid unit, no filter requested — take it
+
         header = 24 if qt_major == 5 else 4
 
         def read_u16_string(str_offset):

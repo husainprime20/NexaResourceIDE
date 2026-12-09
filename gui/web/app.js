@@ -86,6 +86,7 @@ function applyTheme(name) {
   document.body.dataset.theme = S.settings.theme;
   try { localStorage.setItem(SET_KEY, JSON.stringify(S.settings)); } catch (_) {}
   $$('[data-cmd^="theme"]').forEach(b => b.classList.toggle('on', THEME_CMD[b.dataset.cmd] === S.settings.theme));
+  $$('.theme-sw').forEach(b => b.classList.toggle('on', b.dataset.theme === S.settings.theme));
   logLine('info', 'Theme — ' + THEME_NAMES[S.settings.theme]);
 }
 const PANEL_CMD = { toggleExplorer: 'showExplorer', toggleInspector: 'showInspector', toggleDock: 'showDock' };
@@ -351,7 +352,7 @@ function renderTabs() {
   const host = $('#tabs'); host.innerHTML = '';
   S.tabs.forEach(t => {
     const b = document.createElement('button');
-    b.className = 'tab' + (t.id === S.activeTab ? ' on' : '') + (t.kind === 'qml' ? ' qml' : '');
+    b.className = 'tab' + (t.id === S.activeTab ? ' on' : '') + (t.kind === 'qml' ? ' qml' : '') + (t.dirty ? ' dirty' : '');
     b.innerHTML = `<span class="tdot"></span><span>${esc(t.title)}</span>${t.id !== 'welcome' ? '<span class="x" title="Close">×</span>' : ''}`;
     b.addEventListener('click', e => { if (e.target.classList.contains('x')) return closeTab(t.id); activateTab(t.id); });
     host.appendChild(b);
@@ -380,7 +381,7 @@ function openResourceTab(payload) {
   let t = S.tabs.find(x => x.id === id);
   const fname = fileName(payload.name || 'file');
   const kind = payload.kind === 'image' ? 'image' : (payload.kind === 'hex' ? 'hex' : 'qml');
-  if (!t) { t = { id, kind, title: fname.length > 26 ? fname.slice(0, 24) + '…' : fname, cache: payload }; S.tabs.push(t); }
+  if (!t) { t = { id, kind, title: fname.length > 26 ? fname.slice(0, 24) + '…' : fname, cache: payload, dirty: false }; S.tabs.push(t); }
   else { t.cache = payload; t.kind = kind; }
   activateTab(id);
 }
@@ -440,7 +441,8 @@ const COMMANDS = [
   { t: 'Extract all resources', d: 'Dump every payload to a folder', k: '', ico: '<path d="M12 3v12M8 7l4-4 4 4M4 17v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>', run: () => extractAll() },
   { t: 'Save patch as…', d: 'Export the active document (Ctrl+S)', k: 'Ctrl+S', ico: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>', run: () => saveEditorCopy() },
   { t: 'Strip AOT (QV4)', d: 'Invalidate embedded bytecode — backup is written first', k: '', ico: '<path d="M4 7h16M4 12h16M4 17h10"/><circle cx="19" cy="17" r="2.4"/>', run: () => stripAot() },
-  { t: 'Patch into binary', d: 'Write edits back in place (F7)', k: 'F7', ico: '<path d="M14.5 4.5l5 5L9 20H4v-5z"/><path d="M12.5 6.5l5 5"/>', run: () => patchAction() },
+  { t: 'Patch active tab', d: 'Write this buffer back into the binary (F7)', k: 'F7', ico: '<path d="M14.5 4.5l5 5L9 20H4v-5z"/><path d="M12.5 6.5l5 5"/>', run: () => patchSelected() },
+  { t: 'Rebuild binary', d: 'Patch every edited tab + strip QV4 + re-scan (Ctrl+F7)', k: 'Ctrl+F7', ico: '<path d="M4 12a8 8 0 0 1 13.6-5.7M20 4v5h-5"/><path d="M20 12a8 8 0 0 1-13.6 5.7M4 20v-5h5"/>', run: () => rebuildAll() },
   { t: 'Toggle Explorer', d: 'Show / hide the file explorer (Ctrl+1)', k: 'Ctrl+1', ico: '<path d="M4 6h16M4 12h10M4 18h10"/>', run: () => togglePanel('showExplorer') },
   { t: 'Toggle Inspector', d: 'Show / hide the inspector (Ctrl+2)', k: 'Ctrl+2', ico: '<rect x="13" y="3" width="8" height="18" rx="1.5"/><path d="M3 6h6M3 12h6M3 18h6"/>', run: () => togglePanel('showInspector') },
   { t: 'Theme — Mono Glass', d: 'Default mono glass finish', k: '', ico: '<circle cx="12" cy="12" r="8"/>', run: () => applyTheme('mono') },
@@ -506,7 +508,10 @@ async function saveEditorCopy() {
   const t = S.tabs.find(x => x.id === S.activeTab);
   try {
     const r = await rpc('save_editor_copy', (t && t.title) || 'resource.qml', content);
-    if (r && r.path) { toast('Saved → ' + r.path); logLine('ok', 'Saved a copy → ' + r.path); }
+    if (r && r.path) {
+      if (t && t.cache) { t.cache.text = content; t.dirty = false; renderTabs(); }
+      toast('Saved → ' + r.path); logLine('ok', 'Saved a copy → ' + r.path);
+    }
   } catch (e) { toast(e.message); }
 }
 function requireBinaryLoaded() {
@@ -515,24 +520,100 @@ function requireBinaryLoaded() {
   return false;
 }
 async function stripAot() {
+  if (S.stripping) return toast('A Strip AOT run is already in progress…');
   if (!requireBinaryLoaded()) return;
-  if (!window.confirm('Strip AOT (QV4)\n\nInvalidate embedded QV4 bytecode units so Qt recompiles your edited QML/JS at runtime.\n\nA .bak backup of the binary is written next to it first. Continue?')) return;
+  const file = $('#binName').textContent;
+  const ok = await confirmDialog({
+    title: 'Strip AOT (QV4)', ok: 'Strip AOT',
+    body: `Invalidate every embedded QV4 bytecode unit inside ${file} so Qt recompiles your edited QML/JS at runtime. The binary is patched in place.`,
+    note: 'A .bak backup is written first · the image is swapped atomically, so a running player can be patched',
+  });
+  if (!ok) return;
+  S.stripping = true;
   try {
     const r = await rpc('strip_aot');
     if (r && r.ok) {
-      const msg = `Strip AOT complete — ${r.invalidated} QV4 unit(s) invalidated`;
-      toast(msg); logLine('ok', msg + ` · backup: ${r.backup}`);
-      if (!r.invalidated) logLine('info', 'No live QV4 units found — the binary may already reference source, or was packed differently.');
+      if (r.invalidated) {
+        const msg = `Strip AOT complete — ${r.invalidated} QV4 unit(s) invalidated`;
+        toast(msg); logLine('ok', msg + (r.backup ? ` · backup: ${r.backup}` : ''));
+      } else {
+        toast('No live QV4 units found'); logLine('info', 'Strip AOT: nothing to invalidate — units already reference source or are packed differently.');
+      }
     } else {
       toast('Strip AOT failed'); logLine('err', 'Strip AOT failed: ' + ((r && r.error) || 'unknown error'));
     }
   } catch (e) { toast(e.message); }
+  finally { S.stripping = false; }
 }
-function patchAction() {
-  const msg = 'Patch (F7): the in-place PE writer is drafted and unit-tested but not enabled in this build. Use Extract… / Save Patch As… — the writer ships after review.';
-  toast(msg); logLine('info', msg);
+function parseTabId(id) {
+  const m = /^res:(\d+):(\d+)$/.exec(id || '');
+  return m ? { poolIdx: +m[1], fileIdx: +m[2] } : null;
 }
-function rebuildAction() { patchAction(); }
+async function patchSelected() {
+  const t = S.tabs.find(x => x.id === S.activeTab);
+  const ref = t && parseTabId(t.id);
+  if (!t || !ref || (t.kind !== 'qml' && t.kind !== 'text')) {
+    return toast('Patch works on QML/JS/text resource tabs — open a resource first');
+  }
+  const content = $('#editArea').value;
+  const file = $('#binName').textContent;
+  const ok = await confirmDialog({
+    title: 'Patch into binary', ok: 'Patch',
+    body: `Write the current ${t.title} buffer back into ${file} at its resource slot (in place).`,
+    note: t.dirty ? 'Binary is modified in place · a .bak backup is written first' : 'Tab looks unmodified — the write will be a harmless no-op',
+  });
+  if (!ok) return;
+  try {
+    const r = await rpc('patch_resource', ref.poolIdx, ref.fileIdx, content);
+    if (r && r.ok) {
+      t.cache = t.cache || {}; t.cache.text = content; t.dirty = false; renderTabs();
+      toast('Patched ✓'); logLine('ok', `Patched ${t.title} — ${r.msg}${r.backup ? ' · backup: ' + r.backup : ''}`);
+    } else {
+      toast('Patch refused'); logLine('err', 'Patch refused: ' + ((r && r.error) || 'unknown error'));
+    }
+  } catch (e) { toast(e.message); }
+}
+async function rebuildAll() {
+  if (S.rebuilding) return toast('Rebuild already running…');
+  const file = $('#binName').textContent;
+  const dirty = S.tabs.filter(t => (t.kind === 'qml' || t.kind === 'text') && t.dirty && parseTabId(t.id));
+  if (!dirty.length) return toast('No modified tabs — edit a QML/JS resource, then Rebuild (Ctrl+F7) patches everything in place');
+  const ok = await confirmDialog({
+    title: 'Rebuild binary', ok: `Patch ${dirty.length} + Strip`,
+    body: `Write ${dirty.length} edited resource(s) back into ${file}, then strip QV4 bytecode so Qt recompiles them at runtime.`,
+    note: 'One .bak backup is kept next to the binary · files too big for their slot are skipped, the rest still patch',
+  });
+  if (!ok) return;
+  S.rebuilding = true; $('#toolRebuild').classList.add('busy');
+  const results = [];
+  for (const t of dirty) {
+    const ref = parseTabId(t.id);
+    const content = (t.id === S.activeTab ? $('#editArea').value : (t.cache && t.cache.text)) || '';
+    try {
+      const r = await rpc('patch_resource', ref.poolIdx, ref.fileIdx, content);
+      if (r && r.ok) {
+        t.dirty = false; if (t.cache) t.cache.text = content;
+        results.push([t.title, true]); logLine('ok', `Rebuild patched ${t.title} — ${r.msg}`);
+      } else {
+        results.push([t.title, false]); logLine('err', `Rebuild skipped ${t.title} — ${(r && r.error) || 'unknown error'}`);
+      }
+    } catch (e) {
+      results.push([t.title, false]); logLine('err', `Rebuild failed on ${t.title} — ${e.message}`);
+    }
+  }
+  let stripMsg = 'strip skipped';
+  try {
+    const s = await rpc('strip_aot');
+    if (s && s.ok) { stripMsg = `${s.invalidated} QV4 unit(s) stripped`; logLine('ok', 'Rebuild strip — ' + stripMsg); }
+    else stripMsg = `strip failed (${(s && s.error) || 'unknown'})`;
+  } catch (e) { stripMsg = 'strip unavailable'; logLine('err', 'Rebuild strip failed — ' + e.message); }
+  renderTabs();
+  $('#toolRebuild').classList.remove('busy'); S.rebuilding = false;
+  const okN = results.filter(r => r[1]).length;
+  toast(`Rebuild done — ${okN}/${results.length} patched · ${stripMsg}`);
+  logLine('ok', `Rebuild complete — ${okN}/${results.length} patched, ${stripMsg}`);
+  try { const p = await rpc('current_path'); if (p && p.path) startScan(p.path); } catch (_) {}
+}
 function selectAllAction() {
   const editorPage = $('#pageEditor');
   if (editorPage && !editorPage.hidden) { $('#editArea').focus(); $('#editArea').select(); return; }
@@ -661,13 +742,27 @@ addEventListener('mouseleave', () => { spot.x = -999; });
 })();
 
 /* ───────────────────────── terminal ───────────────────────── */
+const termHistory = []; let histIdx = -1;
 async function termExec(raw) {
   const cmd = raw.trim(); if (!cmd) return;
+  termHistory.push(cmd); if (termHistory.length > 80) termHistory.shift(); histIdx = termHistory.length;
   termLine(`<b>nexaresource&gt;</b> ${esc(cmd)}`);
   const [c, ...rest] = cmd.toLowerCase().split(/\s+/);
   const arg = rest.join(' ');
   switch (c) {
-    case 'help': termLine('Commands — help · pools · resources · open · analyze · extract · strip · patch · clear'); break;
+    case 'help': termLine('Commands — help · pools · resources · open · analyze · extract · strip · patch · rebuild · stats · theme <mono|graphite|midnight> · clear'); break;
+    case 'stats': {
+      const files = totalFiles();
+      termLine(`Pools: ${S.pools.length} · Resources: ${fmtNum(files)} · Uncompressed size: ${fmtBytes(totalBytes())} · Arch: ${S.arch || 'unknown'}`);
+      break;
+    }
+    case 'theme': {
+      const t = (rest[0] || '').toLowerCase();
+      if (['mono', 'graphite', 'midnight'].includes(t)) { applyTheme(t); termLine(`Theme — ${t}`); }
+      else termLine('Usage: theme <mono|graphite|midnight>; current = ' + (S.settings.theme || 'mono'));
+      break;
+    }
+    case 'rebuild': rebuildAll(); break;
     case 'pools':
       if (!S.pools.length) termLine('No pools loaded — open a binary first.');
       S.pools.forEach((p, i) => termLine(`Pool ${i + 1} [v${p.version}] — ${fmtNum(p.file_count)} files · ${fmtBytes(p.total_size)}`));
@@ -684,12 +779,26 @@ async function termExec(raw) {
     case 'analyze': case 'rescan': rescan(); break;
     case 'extract': extractSelected(); break;
     case 'strip': stripAot(); break;
-    case 'patch': patchAction(); break;
+    case 'patch': patchSelected(); break;
     case 'clear': $('#termLines').innerHTML = ''; break;
     default: termLine(`Unknown command: ${esc(c)} — try 'help'`, 'warn');
   }
 }
 
+
+
+/* ───────────────────────── workspace (settings) ───────────────────────── */
+function bindWorkspace() {
+  $$('.theme-sw').forEach(b => b.addEventListener('click', () => applyTheme(b.dataset.theme)));
+  const restore = $('#setRestore');
+  if (restore) restore.addEventListener('click', () => {
+    S.settings.showExplorer = true; S.settings.showInspector = true; S.settings.showDock = true;
+    applyTheme('mono'); applyPanelVisibility();
+    $('#dock').classList.remove('collapsed');
+    toast('Workspace restored — panels visible, Mono Glass theme');
+    logLine('info', 'Workspace restored to defaults (panels on, Mono Glass, undocked dock).');
+  });
+}
 
 /* ───────────────────────── about · live presence ───────────────────────── */
 const PRES_KEYS = { dcId: 'nr.discordId', ghUser: 'nr.githubUser', ytUser: 'nr.ytHandle', ytKey: 'nr.ytKey' };
@@ -799,6 +908,26 @@ function toggleSettingsLive(on) {
   if (on) { refreshLive(); liveTimer = setInterval(refreshLive, 45000); }
 }
 
+
+/* ───────────────────────── confirm dialog ───────────────────────── */
+let cfResolve = null;
+function confirmDialog(opts) {
+  return new Promise(resolve => {
+    $('#cfTitle').textContent = opts.title || 'Are you sure?';
+    $('#cfBody').textContent = opts.body || '';
+    $('#cfNote').textContent = opts.note || 'A .bak backup of the binary is written first.';
+    $('#cfOk').textContent = opts.ok || 'Confirm';
+    $('#confirmModal').classList.add('on');
+    $('#confirmModal').setAttribute('aria-hidden', 'false');
+    cfResolve = resolve;
+  });
+}
+function closeConfirm(result) {
+  $('#confirmModal').classList.remove('on');
+  $('#confirmModal').setAttribute('aria-hidden', 'true');
+  if (cfResolve) { const r = cfResolve; cfResolve = null; r(!!result); }
+}
+
 /* ───────────────────────── menus ───────────────────────── */
 let openMenuId = null;
 function closeMenus() {
@@ -827,8 +956,8 @@ const MENU_CMDS = {
   themeGraphite: () => applyTheme('graphite'),
   themeMidnight: () => applyTheme('midnight'),
   stripAot: () => stripAot(),
-  patch: () => patchAction(),
-  rebuild: () => rebuildAction(),
+  patch: () => patchSelected(),
+  rebuild: () => rebuildAll(),
   shortcuts: () => toggleShortcuts(true),
   about: () => openSettingsAbout(),
 };
@@ -881,7 +1010,14 @@ function bindAll() {
   $('#actCopy').addEventListener('click', copySelectedPath);
   $('#inspCopy').addEventListener('click', copySelectedPath);
   $('#editSave').addEventListener('click', saveEditorCopy);
-  $('#editArea').addEventListener('input', highlightNow);
+  $('#editArea').addEventListener('input', () => {
+    const t = S.tabs.find(x => x.id === S.activeTab);
+    if (t && t.cache && (t.kind === 'qml' || t.kind === 'text')) {
+      t.cache.text = $('#editArea').value;
+      if (!t.dirty) { t.dirty = true; renderTabs(); }
+    }
+    highlightNow();
+  });
   $('#editArea').addEventListener('scroll', () => { $('#hlLayer').scrollTop = $('#editArea').scrollTop; $('#hlLayer').scrollLeft = $('#editArea').scrollLeft; });
   $('#dockCollapse').addEventListener('click', toggleDock);
   $('#dockClear').addEventListener('click', () => { $('#outLines').innerHTML = ''; $('#termLines').innerHTML = ''; });
@@ -891,7 +1027,11 @@ function bindAll() {
     $('#dockTerm').hidden = b.dataset.dock !== 'term';
     if (b.dataset.dock === 'term') $('#termInput').focus();
   }));
-  $('#termInput').addEventListener('keydown', e => { if (e.key === 'Enter') { termExec(e.target.value); e.target.value = ''; } });
+  $('#termInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { termExec(e.target.value); e.target.value = ''; return; }
+    if (e.key === 'ArrowUp' && termHistory.length) { e.preventDefault(); histIdx = Math.max(0, histIdx - 1); e.target.value = termHistory[histIdx] || ''; }
+    else if (e.key === 'ArrowDown' && termHistory.length) { e.preventDefault(); histIdx = Math.min(termHistory.length, histIdx + 1); e.target.value = termHistory[histIdx] || ''; }
+  });
   $('#paletteInput').addEventListener('input', e => renderPalette(e.target.value));
   $('#paletteInput').addEventListener('keydown', e => {
     if (e.key === 'ArrowDown') { e.preventDefault(); paletteNav(1); }
@@ -906,12 +1046,16 @@ function bindAll() {
   $('#toolExtract').addEventListener('click', () => extractAll());
   $('#toolSave').addEventListener('click', () => saveEditorCopy());
   $('#toolStrip').addEventListener('click', () => stripAot());
-  $('#toolPatch').addEventListener('click', () => patchAction());
+  $('#toolPatch').addEventListener('click', () => patchSelected());
+  $('#toolRebuild').addEventListener('click', () => rebuildAll());
+  $('#cfOk').addEventListener('click', () => closeConfirm(true));
+  $('#cfCancel').addEventListener('click', () => closeConfirm(false));
+  $('#confirmModal').addEventListener('click', e => { if (e.target.id === 'confirmModal') closeConfirm(false); });
   $('#shortcutsClose').addEventListener('click', () => toggleShortcuts(false));
   $('#shortcuts').addEventListener('click', e => { if (e.target.id === 'shortcuts') toggleShortcuts(false); });
   $('#modalDone').addEventListener('click', hideSuccessModal);
   $('#scrim');
-  bindChrome(); bindSettings(); bindAbout(); bindMenus();
+  bindChrome(); bindSettings(); bindAbout(); bindMenus(); bindWorkspace();
   // tree double-click to open (selects the row first, like a native tree)
   $('#tree').addEventListener('dblclick', e => {
     const row = e.target.closest('.tree-row:not(.dir)');
@@ -931,12 +1075,13 @@ function bindAll() {
     else if (mod && e.key === '/') { e.preventDefault(); $('#filter').focus(); }
     else if (mod && (e.key === 'f' || e.key === 'F')) { e.preventDefault(); $('#filter').focus(); }
     else if (e.key === 'F5') { e.preventDefault(); rescan(); }
-    else if (e.key === 'F7') { e.preventDefault(); patchAction(); }
+    else if (e.key === 'F7' && mod) { e.preventDefault(); rebuildAll(); }
+    else if (e.key === 'F7') { e.preventDefault(); patchSelected(); }
     else if (e.key === 'F1') { e.preventDefault(); toggleShortcuts(true); }
     else if (mod && e.key === '1') { e.preventDefault(); togglePanel('showExplorer'); }
     else if (mod && e.key === '2') { e.preventDefault(); togglePanel('showInspector'); }
     else if (mod && e.shiftKey && (e.key === 'C' || e.key === 'c')) { e.preventDefault(); copySelectedPath(); }
-    else if (e.key === 'Escape') { closePalette(); closeMenus(); toggleShortcuts(false); if ($('#settings').classList.contains('on')) toggleSettings(); hideSuccessModal(); }
+    else if (e.key === 'Escape') { closePalette(); closeMenus(); closeConfirm(false); toggleShortcuts(false); if ($('#settings').classList.contains('on')) toggleSettings(); hideSuccessModal(); }
     else if (e.key === '/' && !/INPUT|TEXTAREA/.test((e.target.tagName || ''))) { e.preventDefault(); $('#filter').focus(); }
   });
   // drag & drop (best-effort; webviews may not expose full path)
@@ -958,11 +1103,15 @@ function boot() {
   S.tabs = [{ id: 'welcome', kind: 'welcome', title: 'Welcome' }];
   activateTab('welcome');
   requestAnimationFrame(fxTick);
-  logLine('info', 'NexaResource IDE v3.1.0 ready. Open a Qt binary to begin.');
-  const bridge = window.pywebview && window.pywebview.api;
-  logLine(bridge ? 'ok' : 'err', bridge ? 'Backend bridge connected (pywebview).'
-                                       : 'Backend bridge MISSING — this build cannot talk to Python.');
-  if (!bridge) toast('Backend bridge missing — see Output');
+  logLine('info', 'NexaResource IDE v3.2.0 ready. Open a Qt binary to begin.');
+  rpc('about_info').then(a => { if (a && a.version) $('#aboutVer').textContent = 'v' + a.version + ' · ' + (a.build || 'glass-mono') + ' build'; }).catch(() => {});
+  let bridgeAttempt = 0;
+  (function checkBridge() {
+    const bridge = window.pywebview && window.pywebview.api;
+    if (bridge) { logLine('ok', 'Backend bridge connected (pywebview).'); return; }
+    if (++bridgeAttempt > 50) { logLine('err', 'Backend bridge MISSING — this build cannot talk to Python.'); toast('Backend bridge missing — see Output'); return; }
+    setTimeout(checkBridge, 120);
+  })();
 }
 boot();
 })();

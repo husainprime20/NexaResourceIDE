@@ -37,7 +37,7 @@ window.pywebview = { api: (() => {
   ];
   let polls = 0, scanning = false, extracting = false, extractDone = false;
   return {
-    hello: async () => ({ name: 'NexaResource IDE', version: '3.1.0', core: true }),
+    hello: async () => ({ name: 'NexaResource IDE', version: '3.2.0', core: true }),
     current_path: async () => ({ path: 'D:/BlueStacks_msi5/HD-Player.exe' }),
     start_scan: async (p) => { scanning = true; polls = 0; extracting = false; extractDone = false; return { started: true, filePath: 'D:/BlueStacks_msi5/HD-Player.exe', fileName: 'HD-Player.exe' }; },
     poll: async () => {

@@ -19,25 +19,47 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
   translucent blurred cards, ambient rain-on-glass canvas FX, custom glow
   cursor and a settings popup (rain / light bands / edge comet / cursor
   spotlight / reduced-motion toggle).
-- **Binary loading** — open a PE file (Ctrl+O or drag & drop); it is scanned
-  on a background thread with live Output-panel logging.
+- **Menu bar + toolbar** — File / Edit / View / Themes / Tools / Help with a
+  known keymap, plus one-click toolbar for open, re-scan, filter, extract,
+  save-patch-as and a prominent **Rebuild** action.
+- **Themes** — Mono Glass (default), Graphite and Midnight, with
+  per-theme CSS variable overrides; panel visibility toggles (Explorer /
+  Inspector / Output dock) persist.
+- **Binary loading** — open a PE file (Ctrl+O or drag & drop); scanned on a
+  background thread with live Output-panel logging and PE architecture
+  detection. **No size limits** on payloads anywhere in the pipeline.
 - **Pool browser** — every Qt resource pool found in the image is listed with
   version, file count, payload size and a deterministic sparkline.
-- **Resource tree** — collapsible directory tree with instant `/`-filter
-  (flat match list) and per-file icons; single click selects, double click opens.
+- **Resource tree** — collapsible directory tree with instant `/`-filter,
+  kind dropdown (All / QML / JS / Images / Text / Other), per-file size
+  column and a live `N nodes` counter; single click selects, double click opens.
 - **Viewers & editors**
   - QML / JS / JSON / text — syntax-highlighted editor (ghost-caret textarea
-    over a highlighted layer) with one-click “Save a copy…”
+    over a highlighted layer) with one-click “Save patch as…”
   - Images (PNG/JPG/GIF/WEBP/BMP/ICO) — inline checkerboard viewer
   - SVG — rendered inline
   - Binary — hex view (colorized offsets / ASCII gutter)
   - Always-on inspector card: type chip, properties table, 96-byte hex preview
+- **Patch & Rebuild** — edits are tracked per tab (dirty dot). `F7` patches
+  the active tab back into the binary at its resource slot; `Ctrl+F7` /
+  **Rebuild** patches every edited tab, then strips QV4 bytecode and
+  re-scans. Slot-size checked, round-trip verified, first `.bak` kept, atomic
+  replace — works even on running executables.
+- **Strip AOT (QV4)** — invalidates embedded QV4 bytecode units in place so
+  Qt recompiles your QML/JS at runtime (`Tools → Strip AOT (QV4)`); `.bak`
+  backup written first.
 - **Extract** — dump selected resources (save dialog) or every payload from
   every pool (`Extract All…`) with a success modal + confetti.
+- **About with live profiles** — Settings → About shows the version/build and
+  three live cards: Discord presence via Lanyard (status dot + current
+  activity), GitHub public profile, and YouTube channel stats (optional
+  Data API key). All three degradable to link-cards offline.
 - **Command palette** — `Ctrl+K` fuzzy command launcher.
 - **Recent files** — persisted locally for one-click re-open.
 - **Bottom dock** — timestamped output log + built-in terminal
-  (`help`, `pools`, `resources`, `open`, `analyze`, `extract`, `clear`).
+  (`help`, `pools`, `resources`, `open`, `analyze`, `extract`, `strip`,
+  `patch`, `rebuild`, `stats`, `theme <mono|graphite|midnight>`,
+  `clear`, with Up/Down history).
 - **Status bar** — live counts (pools / files / bytes), file chip, READY /
   SCANNING pill.
 
@@ -69,9 +91,9 @@ python run_gui.py --legacy-qt
 
 **Option A — pre-built (CI):** every push to the development branch runs
 `.github/workflows/windows-exe.yml` on `windows-latest`. Grab the
-`NexaResourceIDE-Windows-3.1.0` artifact from the **Windows EXE** workflow run
+`NexaResourceIDE-Windows-3.2.0` artifact from the **Windows EXE** workflow run
 (GitHub → Actions). It contains a single, windowed `NexaResourceIDE.exe`
-(icon, version metadata 3.1.0.0). The frozen exe boots the webview UI;
+(icon, version metadata 3.2.0.0). The frozen exe boots the webview UI;
 `--version` prints and exits without opening a window (used by CI).
 
 **Option B — local build:** on a Windows machine with Python 3.9+:

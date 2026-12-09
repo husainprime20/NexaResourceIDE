@@ -440,24 +440,74 @@ class Api:
             return {'ok': False, 'error': f'Cannot read {path}: {exc}'}
 
         try:
-            backup = path + '.bak'
-            if not os.path.exists(backup):
-                import shutil
-                shutil.copy2(path, backup)
             invalidated = qt_resources.invalidate_qv4_units(data)
-            with open(path, 'wb') as fh:
-                fh.write(bytes(data))
+        except Exception as exc:
+            traceback.print_exc()
+            return {'ok': False, 'error': f'Strip scan failed: {exc}'}
+
+        if invalidated <= 0:
+            self._log('info', f'Strip AOT: no live QV4 units found in {os.path.basename(path)} — nothing to invalidate')
+            return {'ok': True, 'invalidated': 0, 'backup': None}
+
+        try:
+            from core import pe_writer
+            backup = pe_writer.replace_binary_atomic(path, bytes(data))
         except Exception as exc:
             traceback.print_exc()
             return {'ok': False, 'error': f'Strip failed: {exc}'}
 
         self._data = bytes(data)
-        if invalidated:
-            self._log('ok', f'Strip AOT: invalidated {invalidated} QV4 unit(s) in {os.path.basename(path)} (backup: {os.path.basename(backup)})')
-            self._log('info', 'Qt will recompile the QML from source on next launch — edits now take effect at runtime')
-        else:
-            self._log('info', f'Strip AOT: no live QV4 units found in {os.path.basename(path)} — nothing to invalidate')
+        self._log('ok', f'Strip AOT: invalidated {invalidated} QV4 unit(s) in {os.path.basename(path)} (backup: {os.path.basename(backup)})')
+        self._log('info', 'Qt will recompile the QML from source on next launch — edits now take effect at runtime')
         return {'ok': True, 'invalidated': int(invalidated), 'backup': backup}
+
+    def patch_resource(self, pool_index, file_index, content):
+        """
+        Write `content` back INTO the binary at the resource's slot — in place.
+
+        Safety rails: slot-size check, zlib recompress for compressed slots,
+        first `.bak` kept, atomic replace (never opens the original for
+        writing — works on running images), round-trip verification with
+        restore-on-failure. Refuses cleanly when the edit grew too big.
+        """
+        if not HAVE_CORE:
+            return {'ok': False, 'error': 'core modules failed to import'}
+        path = self._path
+        if not path:
+            return {'ok': False, 'error': 'Open a binary first'}
+        if not os.path.exists(path):
+            return {'ok': False, 'error': 'File no longer exists: ' + path}
+        try:
+            pi, fi = int(pool_index), int(file_index)
+            info = self._file_info(pi, fi)
+        except Exception as exc:
+            return {'ok': False, 'error': f'Bad resource reference: {exc}'}
+
+        payload = (content or '')
+        try:
+            new_bytes = payload.encode('utf-8')
+        except UnicodeEncodeError as exc:
+            return {'ok': False, 'error': f'Content is not valid UTF-8: {exc}'}
+
+        from core import pe_writer
+        ok, msg, backup = pe_writer.patch_file(path, info, new_bytes)
+        if not ok:
+            self._log('err', f'Patch refused: {msg}')
+            return {'ok': False, 'error': msg}
+
+        # keep the in-memory image in sync so subsequent strips/reads see truth
+        try:
+            with open(path, 'rb') as fh:
+                self._data = fh.read()
+        except OSError:
+            pass
+
+        name = info.get('name') or info.get('path') or 'resource'
+        if backup:
+            self._log('ok', f'Patched {name} into {os.path.basename(path)} — {msg}')
+        else:
+            self._log('info', f'{name}: {msg}')
+        return {'ok': True, 'msg': msg, 'backup': backup}
 
     def live_profile(self, discord_id=None, github=None, yt_handle=None, yt_key=None):
         """
