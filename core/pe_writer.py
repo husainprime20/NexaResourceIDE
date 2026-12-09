@@ -156,6 +156,49 @@ def _fit_candidates(content):
     return candidates
 
 
+def schedule_replace_on_reboot(target, source):
+    """
+    Register source -> target for replacement at the next boot via
+    MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING).
+    Works even while `target` is locked by a running process — Windows
+    applies it at session start before the file is needed. Needs admin
+    rights (writes PendingFileRenameOperations).
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        MOVEFILE_REPLACE_EXISTING = 0x1
+        MOVEFILE_DELAY_UNTIL_REBOOT = 0x4
+        MOVEFILE_WRITE_THROUGH = 0x8
+        return bool(ctypes.windll.kernel32.MoveFileExW(
+            str(source), str(target),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_WRITE_THROUGH))
+    except Exception:
+        return False
+
+
+def stage_pending(target, image, cause):
+    """
+    Last-resort path when `target` cannot be replaced now (e.g. the running
+    executable holds it): write the patched image next to the target and ask
+    Windows to apply it on next reboot. Returns (staged_path_or_None, message).
+    """
+    staged = target + '.nexaresource-pending'
+    try:
+        with open(staged, 'wb') as fh:
+            fh.write(image)
+    except OSError as e2:
+        return None, (f"cannot write staged pending file ({e2}); original untouched ({cause})")
+    if schedule_replace_on_reboot(target, staged):
+        return staged, (f"FILE LOCKED by the running process — patched image staged as "
+                        f"{os.path.basename(staged)} and scheduled to be applied automatically "
+                        f"on the next reboot. Or close the app and Rebuild.")
+    return staged, (f"cannot replace {os.path.basename(target)}: {cause} — close the running "
+                    f"program (e.g. quit BlueStacks) or run as administrator, then Rebuild "
+                    f"(patched image kept at {os.path.basename(staged)})")
+
+
 def patch_entry(data, file_info, new_content):
     """
     Compute an in-place patch. `data` must be a writable bytearray of the
@@ -208,9 +251,33 @@ def patch_file(path, file_info, new_content):
     writing — uses replace_binary_atomic). Returns (ok, msg, backup_path).
     Verifies the patched file by reading the entry back; restores the .bak
     if verification fails.
+
+    If the edit cannot fit the resource's slot at best-fit compression, the
+    edit is relocated into a NEW appended section (no byte ceiling) via
+    core.pe_relocate instead of being refused.
     """
     with open(path, "rb") as fh:
         data = bytearray(fh.read())
+
+    flags = file_info.get('flags')
+    entry = file_info.get('entry_offset', 0)
+    in_place = False
+    if flags in (FLAG_FILE, FLAG_FILE_COMP) and in_range(data, entry, 4):
+        old_size = read_be32(data, entry)
+        if flags == FLAG_FILE:
+            in_place = len(new_content) <= old_size
+        else:
+            in_place = min(len(c) for _, c in _fit_candidates(bytes(new_content))) <= old_size
+
+    if not in_place:
+        if flags in (FLAG_FILE, FLAG_FILE_COMP):
+            try:
+                from core import pe_relocate
+            except Exception as exc:
+                return False, f"resource slot too small and relocation engine failed to load — {exc}", None
+            return pe_relocate.relocate_file(path, file_info, new_content)
+        ok, msg = patch_entry(data, file_info, new_content)
+        return False, msg, None
 
     ok, msg = patch_entry(data, file_info, new_content)
     if not ok:
@@ -220,7 +287,11 @@ def patch_file(path, file_info, new_content):
         if fh.read() == bytes(data):
             return True, "unchanged — content identical to what is already patched in", None
 
-    backup = replace_binary_atomic(path, bytes(data))
+    try:
+        backup = replace_binary_atomic(path, bytes(data))
+    except OSError as exc:
+        staged, msg2 = stage_pending(path, bytes(data), exc)
+        return False, msg2, staged
 
     # verify: read the entry back and compare round-trip
     from core.qt_resources import read_file

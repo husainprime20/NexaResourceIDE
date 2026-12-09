@@ -341,7 +341,9 @@ def files_in_pool(data, sections, pool_info):
                 'entry_offset': raw_offset,
                 'flags': node['flags'],
                 'size': size,
-                'compressed': node['flags'] == FLAG_FILE_COMP
+                'compressed': node['flags'] == FLAG_FILE_COMP,
+                'node_offset': node['offset'],
+                'node_index': node['index'],
             })
 
         return True
@@ -771,6 +773,12 @@ def scan_resources(file_path):
         }
 
         files = files_in_pool(data, sections, pool_link)
+        for f in files:
+            f['pool_data_rva'] = data_rva
+            f['node_size'] = node_size
+            f['tree_offset'] = tree_raw
+            f['name_base'] = names_raw
+            f['version'] = version
 
         pool_result = {
             'version': version,

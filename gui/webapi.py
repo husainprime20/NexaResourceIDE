@@ -522,12 +522,15 @@ class Api:
 
     def patch_resource(self, pool_index, file_index, content):
         """
-        Write `content` back INTO the binary at the resource's slot — in place.
-
-        Safety rails: slot-size check, zlib recompress for compressed slots,
-        first `.bak` kept, atomic replace (never opens the original for
-        writing — works on running images), round-trip verification with
-        restore-on-failure. Refuses cleanly when the edit grew too big.
+        Write `content` back into the binary at the resource's slot — in
+        place when it fits (best-fit zstd/zlib ladder), otherwise via a new
+        appended PE section (`.nres0`) with the resource's pool node
+        repointed at it — no byte ceiling. Safety rails: first `.bak` kept,
+        atomic replace (never opens the original for writing), round-trip
+        verification of the WHOLE pool with restore-on-failure. If the file
+        is locked by a running process, the patched image is staged and
+        scheduled to be applied on the next reboot (needs admin) — or the
+        user closes the app and rebuilds.
         """
         if not HAVE_CORE:
             return {'ok': False, 'error': 'core modules failed to import'}
