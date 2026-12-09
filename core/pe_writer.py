@@ -133,6 +133,29 @@ def replace_binary_atomic(path, data, backup_path=None):
     return backup_path
 
 
+def _fit_candidates(content):
+    """
+    Build (name, compressed_bytes) candidates for new resource content.
+
+    The slot format stores no compression-type byte — Qt readers sniff zstd
+    first, then zlib — so any algorithm that decompresses correctly may be
+    written into the slot. We try a ladder (best last resort: zlib-9, which
+    is what older Qt emits) and keep the smallest output.
+    """
+    candidates = []
+    try:
+        import zstandard as zstd
+        candidates.append(("zstd-22", zstd.ZstdCompressor(level=22).compress(content)))
+        candidates.append(("zstd-19", zstd.ZstdCompressor(level=19).compress(content)))
+        candidates.append(("zstd-15", zstd.ZstdCompressor(level=15).compress(content)))
+        candidates.append(("zstd-9", zstd.ZstdCompressor(level=9).compress(content)))
+        candidates.append(("zstd-3", zstd.ZstdCompressor(level=3).compress(content)))
+    except Exception:
+        pass
+    candidates.append(("zlib-9", zlib.compress(content, 9)))
+    return candidates
+
+
 def patch_entry(data, file_info, new_content):
     """
     Compute an in-place patch. `data` must be a writable bytearray of the
@@ -161,11 +184,12 @@ def patch_entry(data, file_info, new_content):
         old_uncompressed = read_be32(data, entry + 4)
         if not in_range(data, entry + 8, old_compressed):
             return False, "compressed slot out of range — resource table may be inconsistent"
-        new_compressed = zlib.compress(bytes(new_content), 9)
+        best_name, new_compressed = min(_fit_candidates(bytes(new_content)), key=lambda x: len(x[1]))
         if len(new_compressed) > old_compressed:
-            return False, (f"rebuilt resource is {len(new_compressed):,} bytes compressed — "
-                           f"the slot only holds {old_compressed:,}. Original payload was "
-                           f"{old_uncompressed:,} bytes; make the edit smaller.")
+            shortfall = len(new_compressed) - old_compressed
+            return False, (f"rebuilt resource is {len(new_compressed):,} bytes compressed even after refit "
+                           f"({best_name}) — the slot only holds {old_compressed:,} (short by {shortfall:,}). "
+                           f"Original payload was {old_uncompressed:,} bytes; trim the edit.")
         data[entry:entry + 4] = struct.pack(">I", len(new_compressed))
         data[entry + 4:entry + 8] = struct.pack(">I", len(new_content))
         data[entry + 8:entry + 8 + len(new_compressed)] = new_compressed
@@ -173,7 +197,7 @@ def patch_entry(data, file_info, new_content):
         if tail:
             data[entry + 8 + len(new_compressed):entry + 8 + old_compressed] = b"\x00" * tail
         return True, (f"patched {len(new_content):,} bytes → {len(new_compressed):,} compressed "
-                      f"(slot {old_compressed:,})")
+                      f"({best_name}, slot {old_compressed:,})")
 
     return False, f"entry is not a file resource (flags={flags}) — only QML/JS/images/text can be patched"
 

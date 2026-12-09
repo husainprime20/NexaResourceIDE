@@ -44,7 +44,10 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
   the active tab back into the binary at its resource slot; `Ctrl+F7` /
   **Rebuild** patches every edited tab, then strips QV4 bytecode and
   re-scans. Slot-size checked, round-trip verified, first `.bak` kept, atomic
-  replace — works even on running executables.
+  replace — works even on running executables. Compressed slots are **refit**
+  automatically: the editor re-encodes with a zstd (22/19/15/9/3) + zlib-9
+  ladder and keeps the smallest output that fits the slot; when nothing fits,
+  the refusal message says exactly how many bytes are missing.
 - **Strip AOT (QV4)** — invalidates embedded QV4 bytecode units in place so
   Qt recompiles your QML/JS at runtime (`Tools → Strip AOT (QV4)`); `.bak`
   backup written first.
