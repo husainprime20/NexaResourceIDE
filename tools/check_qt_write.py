@@ -14,7 +14,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core import qt_resources
+from core import pe_writer, process_guard, qt_resources
 from core.pe_writer import _fit_candidates, patch_entry
 from gui.webapi import Api
 
@@ -413,6 +413,66 @@ def main():
     for _name, payload in candidates:
         assert qt_quncompress(payload) == sample
 
+    # The process guard matches a full executable path, but fails closed when
+    # Windows exposes only a same-named process (for example, access denied).
+    with tempfile.TemporaryDirectory(prefix='nexa-process-guard-') as temp:
+        target = os.path.join(temp, 'HD-Player.exe')
+        other = os.path.join(temp, 'other', 'HD-Player.exe')
+        assert len(process_guard.matching_processes(target, [
+            {'pid': 101, 'image_name': 'HD-Player.exe', 'path': target}])) == 1
+        assert not process_guard.matching_processes(target, [
+            {'pid': 102, 'image_name': 'HD-Player.exe', 'path': other}])
+        assert len(process_guard.matching_processes(target, [
+            {'pid': 103, 'image_name': 'HD-Player.exe', 'path': None}])) == 1
+    assert process_guard.processes_using_path(sys.executable), \
+        'the platform process enumerator must identify the current Python image'
+
+    # A stale scan must not overwrite a binary changed by another process.
+    with tempfile.TemporaryDirectory(prefix='nexa-stale-target-') as temp:
+        target = os.path.join(temp, 'target.exe')
+        scanned = b'original image'
+        external = b'external change'
+        with open(target, 'wb') as fh:
+            fh.write(external)
+        try:
+            pe_writer.replace_binary_atomic(target, b'candidate', expected_original=scanned)
+        except OSError as exc:
+            assert 'target changed since it was scanned' in str(exc)
+        else:
+            raise AssertionError('stale target image was overwritten')
+        with open(target, 'rb') as fh:
+            assert fh.read() == external
+        assert not os.path.exists(target + '.bak')
+
+    # Atomic replacement failures leave the original in place; the writer no
+    # longer renames a locked executable to a .pre-swap path as a workaround.
+    with tempfile.TemporaryDirectory(prefix='nexa-atomic-refusal-') as temp:
+        target = os.path.join(temp, 'target.exe')
+        original_image = b'known-good image'
+        with open(target, 'wb') as fh:
+            fh.write(original_image)
+        real_replace = pe_writer.os.replace
+
+        def deny_replace(_src, _dst):
+            raise PermissionError('simulated image lock')
+
+        pe_writer.os.replace = deny_replace
+        try:
+            try:
+                pe_writer.replace_binary_atomic(
+                    target, b'candidate image', expected_original=original_image)
+            except OSError as exc:
+                assert 'target was not bypassed or renamed' in str(exc)
+            else:
+                raise AssertionError('atomic replacement failure was ignored')
+        finally:
+            pe_writer.os.replace = real_replace
+        with open(target, 'rb') as fh:
+            assert fh.read() == original_image
+        assert open(target + '.bak', 'rb').read() == original_image
+        assert not os.path.exists(target + '.pre-swap')
+        assert not [name for name in os.listdir(temp) if name.endswith('.tmp')]
+
     entry = 96
     original = b'Window { property color primary100: "#112233" }\n'
     edited = b'Window { property color primary100: "#ddeeff" }\n'
@@ -713,6 +773,156 @@ def main():
         pe.close()
         assert result['backup'] and open(result['backup'], 'rb').read() == original_image
 
+    # Rebuild now runs in the backend as one transaction: stage two resources,
+    # validate both, then replace the target once with an exact .bak.
+    with tempfile.TemporaryDirectory(prefix='nexa-batch-rebuild-') as temp:
+        exe = os.path.join(temp, 'HD-Player.exe')
+        original_image, _link = make_pe_pool(exe)
+        api = Api()
+        api._path = exe
+        api._data = original_image
+        api._pools = qt_resources.scan_resources(exe)
+        source_index = next(i for i, f in enumerate(api._pools[0]['files'])
+                            if f['path'] == 'UiSettingsWindow.qml')
+        sidebar_index = next(i for i, f in enumerate(api._pools[0]['files'])
+                             if f['path'] == 'PlrSidebar.qml')
+        source_edit = 'Window { property int atomicRebuildSource: 123 }\n'
+        sidebar_edit = 'Window { property int atomicRebuildSidebar: 456 }\n'
+        result = api.rebuild_resources([
+            {'pool_index': 0, 'file_index': source_index, 'content': source_edit},
+            {'pool_index': 0, 'file_index': sidebar_index, 'content': sidebar_edit},
+        ])
+        assert result['ok'] and result['diskVerified'] and result['written'], result
+        assert result['runtimeVerified'] is False and len(result['files']) == 2
+        assert result['backup'] and open(result['backup'], 'rb').read() == original_image
+        with open(exe, 'rb') as fh:
+            rebuilt_image = fh.read()
+        rebuilt = {f['path']: qt_resources.read_file(rebuilt_image, f)
+                   for f in api._pools[0]['files']}
+        assert rebuilt['UiSettingsWindow.qml'] == source_edit.encode('utf-8')
+        assert rebuilt['PlrSidebar.qml'] == sidebar_edit.encode('utf-8')
+        assert api._data == rebuilt_image
+
+    # If any staged patch fails, no partial resource edits reach the selected
+    # target and no backup is created for an uncommitted candidate.
+    with tempfile.TemporaryDirectory(prefix='nexa-batch-refusal-') as temp:
+        exe = os.path.join(temp, 'HD-Player.exe')
+        original_image, _link = make_pe_pool(exe)
+        api = Api()
+        api._path = exe
+        api._data = original_image
+        api._pools = qt_resources.scan_resources(exe)
+        source_index = next(i for i, f in enumerate(api._pools[0]['files'])
+                            if f['path'] == 'UiSettingsWindow.qml')
+        sidebar_index = next(i for i, f in enumerate(api._pools[0]['files'])
+                             if f['path'] == 'PlrSidebar.qml')
+        real_patch_file = pe_writer.patch_file
+        calls = {'count': 0}
+
+        def refuse_second_stage(path, info, content, clear_disk_cache=True):
+            calls['count'] += 1
+            if calls['count'] == 2:
+                return False, 'simulated second-resource validation failure', None
+            return real_patch_file(path, info, content, clear_disk_cache=clear_disk_cache)
+
+        pe_writer.patch_file = refuse_second_stage
+        try:
+            result = api.rebuild_resources([
+                {'pool_index': 0, 'file_index': source_index,
+                 'content': 'Window { property int stagedFirst: 1 }\n'},
+                {'pool_index': 0, 'file_index': sidebar_index,
+                 'content': 'Window { property int stagedSecond: 2 }\n'},
+            ])
+        finally:
+            pe_writer.patch_file = real_patch_file
+        assert calls['count'] == 2 and not result['ok'], result
+        assert 'original target unchanged' in result['error']
+        with open(exe, 'rb') as fh:
+            assert fh.read() == original_image
+        assert not os.path.exists(exe + '.bak')
+
+    # A process guard refusal must happen before even creating a target backup.
+    with tempfile.TemporaryDirectory(prefix='nexa-running-refusal-') as temp:
+        exe = os.path.join(temp, 'HD-Player.exe')
+        original_image, _link = make_pe_pool(exe)
+        api = Api()
+        api._path = exe
+        api._data = original_image
+        api._pools = qt_resources.scan_resources(exe)
+        source_index = next(i for i, f in enumerate(api._pools[0]['files'])
+                            if f['path'] == 'UiSettingsWindow.qml')
+        real_assert_stopped = process_guard.assert_not_running
+
+        def refuse_running(_path):
+            raise process_guard.ProcessCheckError('simulated process is running')
+
+        process_guard.assert_not_running = refuse_running
+        try:
+            result = api.patch_resource(0, source_index, 'Window { property int blocked: 1 }\n')
+        finally:
+            process_guard.assert_not_running = real_assert_stopped
+        assert not result['ok'] and not result['written']
+        assert 'simulated process is running' in result['error']
+        with open(exe, 'rb') as fh:
+            assert fh.read() == original_image
+        assert not os.path.exists(exe + '.bak')
+
+    # Strip AOT verifies the candidate PE and every resource pool before and
+    # after replacement, and invalidates only a structurally valid QV4 unit.
+    with tempfile.TemporaryDirectory(prefix='nexa-strip-aot-') as temp:
+        exe = os.path.join(temp, 'HD-Player.exe')
+        original_image, _link = make_pe_pool(exe)
+        raw_unit = make_qv4_unit('IndependentPanel.qml')
+        with open(exe, 'ab') as fh:
+            fh.write(b'\0' * 8 + raw_unit + b'\0' * 8)
+        with open(exe, 'rb') as fh:
+            original_image = fh.read()
+        api = Api()
+        api._path = exe
+        api._data = original_image
+        api._pools = qt_resources.scan_resources(exe)
+        result = api.strip_aot()
+        assert result['ok'] and result['diskVerified'] and result['invalidated'] == 1, result
+        assert result['runtimeVerified'] is False
+        assert result['backup'] and open(result['backup'], 'rb').read() == original_image
+        with open(exe, 'rb') as fh:
+            stripped_image = fh.read()
+        unit_pos = stripped_image.find(qt_resources.QV4_MAGIC)
+        assert unit_pos >= 0 and qt_resources.read_le32(stripped_image, unit_pos + 8) == 0
+
+    # A rejected Strip AOT candidate must never create a backup or touch disk.
+    with tempfile.TemporaryDirectory(prefix='nexa-strip-refusal-') as temp:
+        exe = os.path.join(temp, 'HD-Player.exe')
+        original_image, _link = make_pe_pool(exe)
+        with open(exe, 'ab') as fh:
+            fh.write(b'\0' * 8 + make_qv4_unit('RejectedPanel.qml'))
+        with open(exe, 'rb') as fh:
+            original_image = fh.read()
+        api = Api()
+        api._path = exe
+        api._data = original_image
+        api._pools = qt_resources.scan_resources(exe)
+        api._verify_strip_candidate = lambda *_args: (_ for _ in ()).throw(
+            RuntimeError('simulated invalid Strip AOT candidate'))
+        result = api.strip_aot()
+        assert not result['ok'] and not result['written'], result
+        assert 'target unchanged' in result['error']
+        with open(exe, 'rb') as fh:
+            assert fh.read() == original_image
+        assert not os.path.exists(exe + '.bak')
+
+    # The frontend uses the batch backend instead of looping over individual
+    # patch calls, and never strips unrelated AOT units during Rebuild.
+    with open(os.path.join(ROOT, 'gui', 'web', 'app.js'), 'r', encoding='utf-8') as fh:
+        app_js = fh.read()
+    rebuild_start = app_js.index('async function rebuildAll()')
+    rebuild_end = app_js.index('function selectAllAction()', rebuild_start)
+    rebuild_source = app_js[rebuild_start:rebuild_end]
+    assert "rpc('rebuild_resources', edits)" in rebuild_source
+    assert "rpc('patch_resource'" not in rebuild_source
+    assert "rpc('strip_aot')" not in rebuild_source
+    assert 'stripAot(' not in rebuild_source
+
     # Candidate PE/resource-pool validation happens before replace: when an
     # independent parser rejects the candidate, neither the EXE nor a backup
     # is changed.
@@ -786,10 +996,9 @@ def main():
         api._pools = qt_resources.scan_resources(exe)
         source_index = next(i for i, f in enumerate(api._pools[0]['files'])
                             if f['path'] == 'UiSettingsWindow.qml')
-        from core import pe_writer
         real_replace = pe_writer.replace_binary_atomic
 
-        def simulate_locked_replace(target, _image, backup_path=None):
+        def simulate_locked_replace(target, _image, backup_path=None, expected_original=None):
             backup = target + '.bak'
             if not os.path.exists(backup):
                 with open(target, 'rb') as src, open(backup, 'wb') as dst:
@@ -851,7 +1060,7 @@ def main():
         assert {f['path'] for f in full[0]['files']} == {
             'UiSettingsWindow.qml', 'UiSettingsWindow.qmlc', 'PlrSidebar.qml'}
 
-    print('Qt writes + targeted QV4 invalidation + lock refusal + runtime-cache + relocation + PE32/x64 registration PASS')
+    print('Qt writes + atomic batch rebuild + process guard + QV4 invalidation + relocation + PE32/x64 registration PASS')
 
 
 if __name__ == '__main__':

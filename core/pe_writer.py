@@ -15,17 +15,15 @@ compressed (FLAG_FILE_COMP)
     prefix. Compression-level refits must fit the original stored slot; if not,
     the payload is relocated without a resource-slot byte ceiling.
 
-Windows hard rule: NEVER open the original target binary for writing. A running
-(or read-only / flagged) .exe may refuse replacement (ERROR_INVALID_PARAMETER
-→ EINVAL, or ACCESS_DENIED). Instead we:
+Hard safety rule: NEVER open the original target binary for writing and NEVER
+rename it out of the way to bypass an OS lock. Instead we:
 
-  1. write the complete new image to a temp file in the same directory
-     (create + fsync),
-  2. keep/copy the original at `<file>.bak` (once — the first backup is
-     preserved for the whole session),
-  3. os.replace(temp → target) where the filesystem allows it; if the image is
-     mapped/running, fall back to rename-swap (original → <file>.pre-swap,
-     then temp → target), restoring the original if the swap fails.
+  1. write the complete candidate image to a unique temp file in the same
+     directory and fsync it,
+  2. preserve the exact pre-write bytes at `<file>.bak` (first backup wins),
+  3. confirm the target still matches the image that was scanned, then perform
+     one atomic `os.replace(temp → target)`; if the OS refuses, leave the target
+     untouched and report failure.
 
 Every public operation verifies the result by reading the file back.
 """
@@ -41,11 +39,52 @@ from core.qt_resources import (
 )
 
 
-def backup_file(path, suffix=".bak"):
+def backup_file(path, suffix=".bak", expected_bytes=None):
+    """Keep the first backup; when supplied, save the exact scanned image."""
     backup = path + suffix
-    if not os.path.exists(backup):
+    if os.path.exists(backup):
+        return backup
+    if expected_bytes is None:
         shutil.copy2(path, backup)
+        return backup
+
+    mode = 0o600
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        pass
+    try:
+        fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+    except FileExistsError:
+        return backup
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(expected_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        try:
+            os.remove(backup)
+        except OSError:
+            pass
+        raise
     return backup
+
+
+def _read_target(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _assert_expected(path, expected_original):
+    if expected_original is None:
+        return
+    try:
+        current = _read_target(path)
+    except OSError as exc:
+        raise OSError(f"cannot re-read target before replacement: {exc}") from exc
+    if current != expected_original:
+        raise OSError("target changed since it was scanned; no replacement was made")
 
 
 def _clear_readonly(path):
@@ -59,30 +98,55 @@ def _clear_readonly(path):
         pass
 
 
-def replace_binary_atomic(path, data, backup_path=None):
+def replace_binary_atomic(path, data, backup_path=None, expected_original=None):
     """
-    Replace `path` with `data` (bytes) without ever opening the original for
-    writing. Returns the backup path used. Restores the original on failure.
+    Atomically replace `path` without opening the original for writing.
+
+    If ``expected_original`` is supplied, refuse the commit if the target no
+    longer matches the exact image used to build the candidate. The original
+    is never renamed aside: an OS lock is a hard refusal, not a reason to
+    bypass the lock. Returns the first backup path used.
     """
     backup_path = backup_path or (path + ".bak")
     target_dir = os.path.dirname(os.path.abspath(path)) or "."
     base = os.path.basename(path)
-    tmp = os.path.join(target_dir, f".{base}.nexaresource-{os.getpid()}.tmp")
+    fd = None
+    tmp = None
 
+    _assert_expected(path, expected_original)
     _clear_readonly(path)
 
-    # 1. write temp image completely and fsync it
+    # Create a unique sibling temp file so concurrent IDE instances cannot
+    # overwrite each other's candidate images.
     try:
-        with open(tmp, "wb") as fh:
+        fd, tmp = __import__('tempfile').mkstemp(
+            prefix=f".{base}.nexaresource-", suffix=".tmp", dir=target_dir)
+        with os.fdopen(fd, "wb") as fh:
+            fd = None
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode))
+            except OSError:
+                pass
     except OSError as exc:
-        raise OSError(f"tmp file not writable in {target_dir}: {exc}") from exc
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise OSError(f"temporary file not writable in {target_dir}: {exc}") from exc
 
-    # 2. preserve the original as .bak (first copy wins)
+    # Save the scanned bytes, rather than a potentially raced/newer path.
     try:
-        backup_file(path, suffix=".bak")
+        backup_file(path, suffix=".bak", expected_bytes=expected_original)
     except OSError as exc:
         try:
             os.remove(tmp)
@@ -90,50 +154,20 @@ def replace_binary_atomic(path, data, backup_path=None):
             pass
         raise OSError(f"backup failed: {exc} — target left untouched") from exc
 
-    # 3. swap into place
     try:
+        # Detect an external write between the initial read and the commit.
+        _assert_expected(path, expected_original)
         os.replace(tmp, path)
         return backup_path
-    except OSError:
-        pass  # running/mapped image — rename-swap below
-
-    pre_swap = path + ".pre-swap"
-    try:
-        if os.path.exists(pre_swap):
-            os.remove(pre_swap)
-    except OSError:
-        pre_swap = path + f".pre-swap-{os.getpid()}"
-
-    try:
-        os.rename(path, pre_swap)          # allowed on a running image
     except OSError as exc:
         try:
-            os.remove(tmp)
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
         except OSError:
             pass
         raise OSError(
-            f"cannot replace {base}: {exc} — close the running program or "
-            f"run as administrator, then try again") from exc
-
-    try:
-        os.replace(tmp, path)
-    except OSError:
-        # restore the original image
-        try:
-            os.rename(pre_swap, path)
-        except OSError:
-            pass
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise OSError("swap failed — original restored from pre-swap")
-
-    try:
-        os.remove(pre_swap)
-    except OSError:
-        pass  # left on disk; harmless copy of the original
-    return backup_path
+            f"cannot atomically replace {base}: {exc} — target was not bypassed or renamed; "
+            f"close the target application and retry") from exc
 
 
 def _fit_candidates(content):
@@ -211,7 +245,7 @@ def patch_entry(data, file_info, new_content):
     return False, f"entry is not a file resource (flags={flags}) — only QML/JS/images/text can be patched"
 
 
-def patch_file(path, file_info, new_content):
+def patch_file(path, file_info, new_content, clear_disk_cache=True):
     """
     Patch a resource inside an on-disk binary (never opens the original for
     writing — uses replace_binary_atomic). Returns (ok, msg, backup_path).
@@ -244,7 +278,8 @@ def patch_file(path, file_info, new_content):
                 from core import pe_relocate
             except Exception as exc:
                 return False, f"resource slot too small and relocation engine failed to load — {exc}", None
-            return pe_relocate.relocate_file(path, file_info, new_content)
+            return pe_relocate.relocate_file(
+                path, file_info, new_content, clear_disk_cache=clear_disk_cache)
         ok, msg = patch_entry(data, file_info, new_content)
         return False, msg, None
 
@@ -278,7 +313,7 @@ def patch_file(path, file_info, new_content):
         return False, f"candidate failed independent PE/resource validation; target unchanged: {exc}", None
 
     try:
-        backup = replace_binary_atomic(path, bytes(data))
+        backup = replace_binary_atomic(path, bytes(data), expected_original=original_image)
     except OSError as exc:
         return False, locked_target_error(path, exc), None
 
@@ -288,18 +323,25 @@ def patch_file(path, file_info, new_content):
         verify_data = fh.read()
     roundtrip = read_file(verify_data, file_info)
     if roundtrip != bytes(new_content):
-        # verification failed — restore the backup image
+        # Verification failed — restore the exact pre-call image, not the
+        # first-ever .bak (which may predate valid earlier edits). Only replace
+        # the candidate bytes this invocation committed; do not stomp an
+        # external update that raced with verification.
         try:
-            backup_bytes = open(path + ".bak", "rb").read()
-            replace_binary_atomic(path, backup_bytes, backup_path=None)
-            return False, f"patch verification FAILED — original restored from backup", backup
+            replace_binary_atomic(path, original_image, expected_original=verify_data)
+            with open(path, "rb") as fh:
+                restored = fh.read()
+            if restored != original_image:
+                raise OSError("restored image did not verify")
+            return False, "patch verification FAILED — pre-write image restored", backup
         except Exception:
             return False, f"patch verification FAILED and restore failed — manual restore needed: {path}.bak", backup
 
     cache_count = 0
-    if runtime.get('source_names'):
+    if runtime.get('source_names') and clear_disk_cache:
         cache_count = qt_resources.clear_source_qml_cache(
             path, runtime['source_names'], runtime.get('identifiers'))
+    if runtime.get('source_names'):
         msg += (f" · Qt runtime refreshed: {runtime.get('timestamps', 0)} source timestamp(s), "
                 f"{runtime.get('embedded_units', 0)} embedded QML cache(s), "
                 f"{runtime.get('raw_units', 0)} raw QV4 unit(s) invalidated, "

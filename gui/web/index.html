@@ -20,7 +20,7 @@
       <svg viewBox="0 0 34 34" fill="none"><path d="M17 3 30 10.5v13L17 31 4 23.5v-13Z" stroke="#fff" stroke-width="2.3" stroke-linejoin="round"/><path d="M17 3v28M4 10.5l26 13M30 10.5l-26 13" stroke="#fff" stroke-width="1.3" stroke-opacity=".55"/></svg>
     </span>
     <span class="tb-word"><b>NexaResource</b><i>Qt Resource Workbench</i></span>
-    <span class="tb-ver">v3.3.0</span>
+    <span class="tb-ver">v3.3.1</span>
   </div>
   <div class="tb-pill" id="tbPill"><span class="tb-pill-dot"></span><span id="tbPillText">NexaResource IDE — no binary</span></div>
   <div class="tb-btns">
@@ -96,9 +96,9 @@
   <button class="tool-btn" id="toolExtract" title="Extract all resources to a folder"><svg viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M4 17v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></button>
   <button class="tool-btn" id="toolSave" title="Save patch as… (Ctrl+S)"><svg viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg></button>
   <span class="tool-sep"></span>
-  <button class="tool-rebuild" id="toolRebuild" title="Rebuild — patch edited resources and refresh only their matching QML caches; unrelated AOT units stay intact (Ctrl+F7)"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.6-5.7M20 4v5h-5"/><path d="M20 12a8 8 0 0 1-13.6 5.7M4 20v-5h5"/></svg><span>Rebuild</span><kbd>Ctrl+F7</kbd></button>
+  <button class="tool-rebuild" id="toolRebuild" title="Rebuild — stage all edited resources, verify them together, then commit once; matching QML caches only; close the target process first (Ctrl+F7)"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.6-5.7M20 4v5h-5"/><path d="M20 12a8 8 0 0 1-13.6 5.7M4 20v-5h5"/></svg><span>Rebuild</span><kbd>Ctrl+F7</kbd></button>
   <button class="tool-pill" id="toolStrip" title="Advanced: invalidate every embedded QV4 unit; can prevent startup if matching QML/JS sources are absent. Patching already refreshes only matching units."><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/><circle cx="19" cy="17" r="2.4"/></svg>Strip AOT</button>
-  <button class="tool-pill accent" id="toolPatch" title="Patch — write the active resource and verify its bytes/PE structure on disk (F7). Runtime launch is not tested; a .bak is kept first"><svg viewBox="0 0 24 24"><path d="M14.5 4.5l5 5L9 20H4v-5z"/><path d="M12.5 6.5l5 5"/></svg>Patch<kbd>F7</kbd></button>
+  <button class="tool-pill accent" id="toolPatch" title="Patch — verify the active resource and atomically replace the binary (F7). The target process must be closed; runtime launch is not tested"><svg viewBox="0 0 24 24"><path d="M14.5 4.5l5 5L9 20H4v-5z"/><path d="M12.5 6.5l5 5"/></svg>Patch<kbd>F7</kbd></button>
   <span class="tool-spacer"></span>
   <span class="tool-status mono" id="toolStatus">READY</span>
 </div>
@@ -384,7 +384,7 @@
       </svg>
       <div class="about-id">
         <b>NexaResource <span>IDE</span></b>
-        <span class="mono" id="aboutVer">v3.3.0 · glass-mono build</span>
+        <span class="mono" id="aboutVer">v3.3.1 · glass-mono build</span>
         <span class="about-tag">Decompile · Inspect · Rebuild — the Qt resource workbench</span>
       </div>
     </div>

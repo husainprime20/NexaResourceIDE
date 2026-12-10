@@ -524,7 +524,7 @@ def grow_section_image(data, file_info, new_content):
     return bytes(grown), new_info, STRATEGY, comp_desc
 
 
-def relocate_file(path, file_info, new_content, backup_path=None):
+def relocate_file(path, file_info, new_content, backup_path=None, clear_disk_cache=True):
     """
     Patch `new_content` via relocation. Returns (ok, msg, backup_path).
     Never leaves a broken image behind: verification happens in memory, and
@@ -563,7 +563,8 @@ def relocate_file(path, file_info, new_content, backup_path=None):
         return False, str(exc), None
 
     try:
-        backup = pe_writer.replace_binary_atomic(path, new_image, backup_path=backup_path)
+        backup = pe_writer.replace_binary_atomic(
+            path, new_image, backup_path=backup_path, expected_original=image)
     except OSError as exc:
         return False, pe_writer.locked_target_error(path, exc), None
 
@@ -576,7 +577,11 @@ def relocate_file(path, file_info, new_content, backup_path=None):
     # fails, restore the exact pre-edit image (not the first-ever .bak, which
     # may predate earlier successful edits in this session).
     def restore_prewrite_image():
-        pe_writer.replace_binary_atomic(path, image)
+        with open(path, 'rb') as fh:
+            current = fh.read()
+        if current != new_image:
+            raise OSError('target changed after the relocation commit; external bytes were left untouched')
+        pe_writer.replace_binary_atomic(path, image, expected_original=current)
         with open(path, 'rb') as fh:
             restored = fh.read()
         if restored != image:
@@ -598,9 +603,10 @@ def relocate_file(path, file_info, new_content, backup_path=None):
                            f"manual recovery required from {backup}"), backup
 
     cache_count = 0
-    if runtime.get('source_names'):
+    if runtime.get('source_names') and clear_disk_cache:
         cache_count = qt_resources.clear_source_qml_cache(
             path, runtime['source_names'], runtime.get('identifiers'))
+    if runtime.get('source_names'):
         comp_desc += (f" · Qt runtime refreshed ({runtime.get('timestamps', 0)} timestamps, "
                       f"{runtime.get('embedded_units', 0)} embedded caches, "
                       f"{runtime.get('raw_units', 0)} raw units, {cache_count} disk caches)")

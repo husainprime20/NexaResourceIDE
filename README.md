@@ -52,9 +52,13 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
     and a one-click **Hex view** action
 - **Patch & Rebuild** — edits are tracked per tab (dirty dot). `F7` writes
   the active resource into the selected executable; `Ctrl+F7` / **Rebuild**
-  writes each edited tab and refreshes only matching Qt QML runtime caches.
-  Rebuild does **not** strip unrelated QV4 units: doing so can prevent startup
-  when the binary does not contain the corresponding source files. Compressed
+  stages all edited tabs in a temporary image, verifies them together, then
+  commits the finished image once. A failed stage leaves the target unchanged;
+  the first `.bak` is preserved. The backend refuses a patch while the target
+  executable is running and never renames a locked target out of the way.
+  Rebuild refreshes only matching Qt QML runtime caches and does **not** strip
+  unrelated QV4 units: doing so can prevent startup when the binary does not
+  contain the corresponding source files. Compressed
   writes use Qt's actual `qCompress` envelope (big-endian uncompressed-size
   prefix plus a zlib stream, refit levels 9/6/3/1)—never a Python-only codec
   that the emulator cannot decode. If the Qt-compatible payload cannot fit,
@@ -159,9 +163,9 @@ python run_gui.py --legacy-qt
 
 **Option A — pre-built (CI):** every push to the development branch runs
 `.github/workflows/windows-exe.yml` on `windows-latest`. Grab the
-`NexaResourceIDE-Windows-3.3.0` artifact from the **Windows EXE** workflow run
+`NexaResourceIDE-Windows-3.3.1` artifact from the **Windows EXE** workflow run
 (GitHub → Actions). It contains a single, windowed `NexaResourceIDE.exe`
-(icon, version metadata 3.3.0.0). The frozen exe boots the webview UI;
+(icon, version metadata 3.3.1.0). The frozen exe boots the webview UI;
 `--version` prints and exits without opening a window (used by CI).
 
 **Option B — local build:** on a Windows machine with Python 3.9+:

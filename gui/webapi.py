@@ -26,7 +26,7 @@ from gui.version import APP_NAME, APP_VERSION  # noqa: E402
 
 try:
     import pefile  # noqa: F401  (imported for early failure diagnostics)
-    from core import qt_resources
+    from core import process_guard, qt_resources
     HAVE_CORE = True
 except Exception:  # pragma: no cover - import failure path
     HAVE_CORE = False
@@ -177,6 +177,61 @@ class Api:
         if not (0 <= file_index < len(files)):
             raise IndexError(f'File index out of range: {file_index}')
         return files[file_index]
+
+    @staticmethod
+    def _ensure_target_stopped(path):
+        try:
+            process_guard.assert_not_running(path)
+        except process_guard.ProcessCheckError as exc:
+            raise RuntimeError(f'write refused; {exc}') from exc
+
+    @staticmethod
+    def _verify_strip_candidate(candidate, original, original_pools):
+        """Check PE and every Qt pool before/after an all-AOT invalidation."""
+        if len(candidate) != len(original):
+            raise RuntimeError('Strip AOT unexpectedly changed the image length')
+        pe = pefile.PE(data=candidate, fast_load=True)
+        try:
+            sections = qt_resources.get_pe_sections(pe)
+            image_end = max((section['va'] + max(section['virt_size'], section['raw_size'])
+                             for section in sections), default=0)
+            if image_end > int(pe.OPTIONAL_HEADER.SizeOfImage):
+                raise RuntimeError('PE SizeOfImage does not cover all sections')
+        finally:
+            pe.close()
+
+        for pool_index, pool in enumerate(original_pools):
+            version = int(pool['version'])
+            link = {
+                'found': True,
+                'tree_offset': int(pool['tree_raw']),
+                'name_base': int(pool['names_raw']),
+                'data_base_rva': int(pool['data_rva']),
+                'node_size': 14 if version == 1 else 22,
+                'version': version,
+                'explicit_bases': True,
+            }
+            updated = qt_resources.files_in_pool(candidate, sections, link)
+            before_files = pool.get('files', [])
+
+            def key(item):
+                path = str(item.get('path') or item.get('name') or '')
+                return path.replace('\\', '/').casefold(), item.get('node_index')
+
+            before_map = {key(item): item for item in before_files}
+            after_map = {key(item): item for item in updated}
+            if len(before_map) != len(before_files) or before_map.keys() != after_map.keys():
+                raise RuntimeError(f'Qt pool {pool_index + 1} tree changed during Strip AOT')
+            for resource_key, before_info in before_map.items():
+                before_payload = qt_resources.read_file(original, before_info)
+                after_payload = qt_resources.read_file(candidate, after_map[resource_key])
+                if before_payload is not None and after_payload is None:
+                    raise RuntimeError(
+                        f'Qt resource {before_info.get("path") or before_info.get("name")} no longer decodes')
+
+        for position in qt_resources.find_qv4_units(candidate):
+            if qt_resources.read_le32(candidate, position + 8) != 0:
+                raise RuntimeError('one or more valid QV4 units remain active after Strip AOT')
 
     @staticmethod
     def _match_disk_resource(pools, preferred_pool, info):
@@ -663,6 +718,279 @@ class Api:
             'repo': 'github.com/husainprime20/NexaResourceIDE',
         }
 
+    def rebuild_resources(self, edits):
+        """Build all edited resources against a scratch image and commit once."""
+        with self._binary_write_lock:
+            return self._rebuild_resources_locked(edits)
+
+    def _rebuild_resources_locked(self, edits):
+        if not HAVE_CORE:
+            return {'ok': False, 'error': 'core modules failed to import'}
+        if not self._path:
+            return {'ok': False, 'error': 'Open a binary first'}
+        target_path = os.path.abspath(self._path)
+        if not os.path.isfile(target_path):
+            return {'ok': False, 'error': 'File no longer exists: ' + target_path,
+                    'target': target_path, 'written': False}
+        if not isinstance(edits, (list, tuple)) or not edits:
+            return {'ok': False, 'error': 'No edited resources were supplied',
+                    'target': target_path, 'written': False}
+        if len(edits) > 256:
+            return {'ok': False, 'error': 'A single rebuild is limited to 256 resources',
+                    'target': target_path, 'written': False}
+        try:
+            self._ensure_target_stopped(target_path)
+        except RuntimeError as exc:
+            return {'ok': False, 'error': str(exc), 'target': target_path,
+                    'written': False}
+
+        try:
+            with open(target_path, 'rb') as fh:
+                before_bytes = fh.read()
+        except OSError as exc:
+            return {'ok': False, 'error': f'Cannot read target binary {target_path}: {exc}',
+                    'target': target_path, 'written': False}
+        before_hash = hashlib.sha256(before_bytes).hexdigest()
+
+        # Resolve every user-supplied tab against a fresh scan before staging.
+        # A stale or ambiguous reference must never be guessed.
+        try:
+            fresh_pools = qt_resources.scan_resources(target_path)
+        except Exception as exc:
+            return {'ok': False, 'error': f'Cannot rescan {target_path} before rebuild: {exc}',
+                    'target': target_path, 'written': False}
+        normalized = []
+        seen_indices = set()
+        seen_records = {}
+        for index, edit in enumerate(edits):
+            if not isinstance(edit, dict):
+                return {'ok': False, 'error': f'Rebuild edit {index + 1} is malformed',
+                        'target': target_path, 'written': False}
+            try:
+                old_pool_index = int(edit['pool_index'])
+                old_file_index = int(edit['file_index'])
+                content = edit['content']
+                if not isinstance(content, str):
+                    raise TypeError('content must be text')
+                content_bytes = content.encode('utf-8')
+                original_info = dict(self._file_info(old_pool_index, old_file_index))
+            except Exception as exc:
+                return {'ok': False, 'error': f'Rebuild edit {index + 1} is invalid: {exc}',
+                        'target': target_path, 'written': False}
+            old_key = (old_pool_index, old_file_index)
+            if old_key in seen_indices:
+                return {'ok': False, 'error': f'Rebuild contains duplicate tab reference {old_key}',
+                        'target': target_path, 'written': False}
+            seen_indices.add(old_key)
+            if original_info.get('flags') not in (qt_resources.FLAG_FILE, qt_resources.FLAG_FILE_COMP):
+                return {'ok': False,
+                        'error': f'Resource {original_info.get("path") or original_info.get("name")} is not a file resource',
+                        'target': target_path, 'written': False}
+
+            pool_index, fresh_info = self._match_disk_resource(
+                fresh_pools, old_pool_index, original_info)
+            if fresh_info is None:
+                return {'ok': False,
+                        'error': f'Resource {original_info.get("path") or original_info.get("name")} no longer matches the target; rescan and reopen it',
+                        'target': target_path, 'written': False}
+            pool_files = fresh_pools[pool_index].get('files', [])
+            try:
+                file_index = next(i for i, item in enumerate(pool_files) if item is fresh_info)
+            except StopIteration:
+                file_index = pool_files.index(fresh_info)
+
+            record_key = (pool_index, int(fresh_info.get('entry_offset', -1)))
+            prior = seen_records.get(record_key)
+            if prior is not None:
+                if prior['content_bytes'] != content_bytes:
+                    return {'ok': False,
+                            'error': f'Conflicting edits target the same resource record: {fresh_info.get("path") or fresh_info.get("name")}',
+                            'target': target_path, 'written': False}
+                continue
+            item = {
+                'pool_index': pool_index,
+                'file_index': file_index,
+                'info': dict(fresh_info),
+                'content': content,
+                'content_bytes': content_bytes,
+                'name': fresh_info.get('path') or fresh_info.get('name') or f'Resource {index + 1}',
+            }
+            normalized.append(item)
+            seen_records[record_key] = item
+
+        if not normalized:
+            return {'ok': False, 'error': 'No unique resource edits remain after validation',
+                    'target': target_path, 'written': False}
+
+        target_dir = os.path.dirname(target_path) or os.curdir
+        target_name = os.path.basename(target_path)
+        stem, extension = os.path.splitext(target_name)
+        stage_name = f'{stem}.nexa-stage-{os.getpid()}{extension or ".bin"}'
+        committed = False
+        backup = None
+        try:
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix='.nexa-rebuild-', dir=target_dir) as stage_dir:
+                stage_path = os.path.join(stage_dir, stage_name)
+                with open(stage_path, 'wb') as fh:
+                    fh.write(before_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+
+                stage_api = Api()
+                stage_api._path = stage_path
+                stage_api._data = before_bytes
+                stage_api._pools = qt_resources.scan_resources(stage_path)
+                stage_results = []
+                for item in normalized:
+                    stage_pool, stage_info = self._match_disk_resource(
+                        stage_api._pools, item['pool_index'], item['info'])
+                    if stage_info is None:
+                        return {'ok': False,
+                                'error': f"Rebuild staging could not resolve {item['name']}; original target unchanged",
+                                'target': target_path, 'written': False}
+                    stage_files = stage_api._pools[stage_pool].get('files', [])
+                    try:
+                        stage_file = next(i for i, candidate in enumerate(stage_files)
+                                          if candidate is stage_info)
+                    except StopIteration:
+                        stage_file = stage_files.index(stage_info)
+                    stage_api._log('info', f"Staging resource {item['name']} ({len(stage_results) + 1}/{len(normalized)})")
+                    result = stage_api._patch_resource_locked(
+                        stage_pool, stage_file, item['content'], clear_disk_cache=False,
+                        guard_process=False)
+                    if not result.get('ok') or not result.get('diskVerified'):
+                        detail = result.get('error') or result.get('msg') or 'disk verification failed'
+                        return {'ok': False,
+                                'error': f"Rebuild staging failed for {item['name']}: {detail}; original target unchanged",
+                                'target': target_path, 'written': False, 'restored': True}
+                    stage_results.append(result)
+
+                with open(stage_path, 'rb') as fh:
+                    candidate_bytes = fh.read()
+                candidate_pools = qt_resources.scan_resources(stage_path)
+                for item in normalized:
+                    candidate_pool, candidate_info = self._match_disk_resource(
+                        candidate_pools, item['pool_index'], item['info'])
+                    if candidate_info is None:
+                        return {'ok': False,
+                                'error': f"Rebuild candidate lost {item['name']}; original target unchanged",
+                                'target': target_path, 'written': False, 'restored': True}
+                    roundtrip = qt_resources.read_file(candidate_bytes, candidate_info)
+                    if roundtrip != item['content_bytes']:
+                        return {'ok': False,
+                                'error': f"Rebuild candidate did not preserve the edited bytes for {item['name']}; original target unchanged",
+                                'target': target_path, 'written': False, 'restored': True}
+
+                if candidate_bytes == before_bytes:
+                    self._data = before_bytes
+                    self._pools = fresh_pools
+                    self._path = target_path
+                    return {'ok': True, 'msg': 'unchanged — all requested resources already match',
+                            'target': target_path, 'diskVerified': True,
+                            'runtimeVerified': False, 'verificationScope':
+                            'resource bytes and PE/resource structure on disk; emulator not launched',
+                            'beforeSha256': before_hash, 'afterSha256': before_hash,
+                            'backup': None, 'written': False, 'files': [item['name'] for item in normalized]}
+
+                # All edits and PE/resource checks succeeded in scratch space.
+                # Only now can the selected executable be changed.
+                try:
+                    self._ensure_target_stopped(target_path)
+                    from core import pe_writer
+                    backup = pe_writer.replace_binary_atomic(
+                        target_path, candidate_bytes, expected_original=before_bytes)
+                    committed = True
+                except Exception as exc:
+                    return {'ok': False,
+                            'error': f'Rebuild commit refused; original target unchanged: {exc}',
+                            'target': target_path, 'written': False, 'restored': True,
+                            'backup': target_path + '.bak' if os.path.exists(target_path + '.bak') else None}
+
+                try:
+                    with open(target_path, 'rb') as fh:
+                        disk_bytes = fh.read()
+                    if disk_bytes != candidate_bytes:
+                        raise RuntimeError('on-disk image differs from the verified rebuild candidate')
+                    verified_pools = qt_resources.scan_resources(target_path)
+                    for item in normalized:
+                        verify_pool, verify_info = self._match_disk_resource(
+                            verified_pools, item['pool_index'], item['info'])
+                        if verify_info is None or qt_resources.read_file(disk_bytes, verify_info) != item['content_bytes']:
+                            raise RuntimeError(f"on-disk resource mismatch for {item['name']}")
+                except Exception as exc:
+                    try:
+                        with open(target_path, 'rb') as fh:
+                            current_bytes = fh.read()
+                        if current_bytes == candidate_bytes:
+                            pe_writer.replace_binary_atomic(
+                                target_path, before_bytes, expected_original=candidate_bytes)
+                        elif current_bytes != before_bytes:
+                            raise OSError('target changed after rebuild commit; external bytes were left untouched')
+                        with open(target_path, 'rb') as fh:
+                            restored = fh.read()
+                        if restored != before_bytes:
+                            raise OSError('pre-rebuild image restoration did not verify')
+                        return {'ok': False,
+                                'error': f'Rebuild disk verification failed: {exc}; pre-rebuild image restored',
+                                'target': target_path, 'written': current_bytes != before_bytes,
+                                'restored': True, 'backup': backup}
+                    except Exception as restore_exc:
+                        self._data = None
+                        self._pools = []
+                        return {'ok': False,
+                                'error': f'Rebuild verification failed: {exc}; restoration failed: {restore_exc}. Manual recovery may be needed from {backup}',
+                                'target': target_path, 'written': True, 'restored': False,
+                                'backup': backup}
+
+                source_names = []
+                for item in normalized:
+                    path = str(item['info'].get('path') or item['info'].get('name') or '')
+                    if not path.lower().endswith(('.qml', '.js', '.mjs')):
+                        continue
+                    found_pool, found_info = self._match_disk_resource(
+                        verified_pools, item['pool_index'], item['info'])
+                    if found_info is None:
+                        continue
+                    entry = found_info.get('entry_offset')
+                    for alias in verified_pools[found_pool].get('files', []):
+                        if alias.get('entry_offset') == entry:
+                            name = alias.get('name') or alias.get('path')
+                            if name and name not in source_names:
+                                source_names.append(name)
+                cache_count = 0
+                if source_names:
+                    cache_count = qt_resources.clear_source_qml_cache(
+                        target_path, source_names,
+                        qt_resources.qml_runtime_identifiers(source_names))
+
+                after_hash = hashlib.sha256(disk_bytes).hexdigest()
+                self._data = disk_bytes
+                self._pools = verified_pools
+                self._path = target_path
+                self._log('warn', f"Rebuild committed {len(normalized)} resource(s) to {target_path}; "
+                                  f"SHA-256 {before_hash[:12]} → {after_hash[:12]}; "
+                                  f"{cache_count} matching disk cache file(s) cleared; runtime not tested")
+                return {'ok': True,
+                        'msg': f'atomic rebuild committed {len(normalized)} resource(s); {cache_count} matching disk cache file(s) cleared',
+                        'target': target_path, 'diskVerified': True,
+                        'runtimeVerified': False,
+                        'verificationScope': 'all edited resource bytes and PE/resource structure on disk; emulator not launched',
+                        'beforeSha256': before_hash, 'afterSha256': after_hash,
+                        'backup': backup, 'written': True,
+                        'files': [item['name'] for item in normalized]}
+        except Exception as exc:
+            if committed:
+                self._data = None
+                self._pools = []
+                return {'ok': False,
+                        'error': f'Rebuild hit an error after the atomic commit; the target may contain the new image. Verify it and preserve {backup or target_path + ".bak"}: {exc}',
+                        'target': target_path, 'written': True, 'restored': False,
+                        'backup': backup}
+            return {'ok': False,
+                    'error': f'Rebuild staging failed; original target unchanged: {exc}',
+                    'target': target_path, 'written': False, 'restored': True}
+
     def strip_aot(self):
         with self._binary_write_lock:
             return self._strip_aot_locked()
@@ -685,11 +1013,18 @@ class Api:
         if not os.path.exists(target_path):
             return {'ok': False, 'error': 'File no longer exists: ' + target_path}
         try:
+            self._ensure_target_stopped(target_path)
+        except RuntimeError as exc:
+            return {'ok': False, 'error': str(exc), 'target': target_path,
+                    'written': False}
+        try:
             with open(target_path, 'rb') as fh:
                 before_bytes = fh.read()
+            original_pools = qt_resources.scan_resources(target_path)
             data = bytearray(before_bytes)
-        except OSError as exc:
-            return {'ok': False, 'error': f'Cannot read {target_path}: {exc}'}
+        except Exception as exc:
+            return {'ok': False, 'error': f'Cannot read or scan {target_path}: {exc}',
+                    'target': target_path, 'written': False}
         before_hash = hashlib.sha256(before_bytes).hexdigest()
 
         try:
@@ -704,24 +1039,41 @@ class Api:
                     'runtimeVerified': False,
                     'verificationScope': 'no-change; emulator not launched'}
 
+        candidate_bytes = bytes(data)
+        try:
+            self._verify_strip_candidate(candidate_bytes, before_bytes, original_pools)
+        except Exception as exc:
+            return {'ok': False,
+                    'error': f'Strip candidate validation failed; target unchanged: {exc}',
+                    'target': target_path, 'written': False, 'restored': True}
+
         from core import pe_writer
         try:
-            backup = pe_writer.replace_binary_atomic(target_path, bytes(data))
+            self._ensure_target_stopped(target_path)
+            backup = pe_writer.replace_binary_atomic(
+                target_path, candidate_bytes, expected_original=before_bytes)
             with open(target_path, 'rb') as fh:
                 disk_bytes = fh.read()
-            if disk_bytes != bytes(data):
+            if disk_bytes != candidate_bytes:
                 raise RuntimeError('on-disk image differs from the invalidated candidate')
+            refreshed_pools = qt_resources.scan_resources(target_path)
+            self._verify_strip_candidate(disk_bytes, before_bytes, original_pools)
         except Exception as exc:
             try:
                 with open(target_path, 'rb') as fh:
                     current = fh.read()
-                if current != before_bytes:
-                    pe_writer.replace_binary_atomic(target_path, before_bytes)
+                if current == candidate_bytes:
+                    pe_writer.replace_binary_atomic(
+                        target_path, before_bytes, expected_original=candidate_bytes)
+                elif current != before_bytes:
+                    raise OSError('target changed independently; external bytes were left untouched')
                 with open(target_path, 'rb') as fh:
                     restored = fh.read()
                 if restored != before_bytes:
                     raise OSError('pre-strip image restoration did not verify')
                 self._data = before_bytes
+                self._pools = original_pools
+                self._path = target_path
                 return {'ok': False,
                         'error': f'Strip failed: {exc}; pre-strip image restored. Close BlueStacks/HD-Player.exe and retry if the file is locked.',
                         'target': target_path, 'restored': True,
@@ -735,6 +1087,7 @@ class Api:
                         'backup': target_path + '.bak'}
 
         self._data = disk_bytes
+        self._pools = refreshed_pools
         self._path = target_path
         after_hash = hashlib.sha256(disk_bytes).hexdigest()
         self._log('warn', f'Strip AOT: invalidated {invalidated} QV4 unit(s) in {target_path} '
@@ -750,7 +1103,8 @@ class Api:
         with self._binary_write_lock:
             return self._patch_resource_locked(pool_index, file_index, content)
 
-    def _patch_resource_locked(self, pool_index, file_index, content):
+    def _patch_resource_locked(self, pool_index, file_index, content, clear_disk_cache=True,
+                               guard_process=True):
         """
         Write `content` into the selected on-disk PE resource. Compressed
         records use the qCompress format the Qt runtime actually consumes;
@@ -769,6 +1123,13 @@ class Api:
             return {'ok': False, 'error': 'Open a binary first'}
         if not os.path.exists(path):
             return {'ok': False, 'error': 'File no longer exists: ' + path}
+        target_path = os.path.abspath(path)
+        if guard_process:
+            try:
+                self._ensure_target_stopped(target_path)
+            except RuntimeError as exc:
+                return {'ok': False, 'error': str(exc), 'target': target_path,
+                        'written': False}
         try:
             pi, fi = int(pool_index), int(file_index)
             info = self._file_info(pi, fi)
@@ -781,7 +1142,6 @@ class Api:
         except UnicodeEncodeError as exc:
             return {'ok': False, 'error': f'Content is not valid UTF-8: {exc}'}
 
-        target_path = os.path.abspath(path)
         try:
             with open(target_path, 'rb') as fh:
                 before_bytes = fh.read()
@@ -811,15 +1171,31 @@ class Api:
 
         from core import pe_writer
 
-        def fail_and_restore(reason):
-            """Never leave an unverified candidate as the current target."""
+        def fail_and_restore(reason, allow_restore=False):
+            """Restore only a candidate this call is known to have committed."""
             changed = False
             try:
                 with open(target_path, 'rb') as fh:
                     current = fh.read()
                 changed = current != before_bytes
+                if changed and not allow_restore:
+                    # The writer refused before commit or raised unexpectedly.
+                    # Do not overwrite a concurrent external update.
+                    self._data = current
+                    self._path = target_path
+                    try:
+                        self._pools = qt_resources.scan_resources(target_path)
+                    except Exception:
+                        self._pools = []
+                    message = f'{reason} (target changed independently; it was not overwritten)'
+                    self._log('err', f'{message}: {target_path}')
+                    return {'ok': False, 'error': message, 'target': target_path,
+                            'written': False, 'restored': False,
+                            'targetChangedExternally': True,
+                            'backup': (target_path + '.bak') if os.path.exists(target_path + '.bak') else None}
                 if changed:
-                    pe_writer.replace_binary_atomic(target_path, before_bytes)
+                    pe_writer.replace_binary_atomic(
+                        target_path, before_bytes, expected_original=current)
                 with open(target_path, 'rb') as fh:
                     restored = fh.read()
                 if restored != before_bytes:
@@ -849,11 +1225,17 @@ class Api:
                         'backup': target_path + '.bak'}
 
         try:
-            ok, msg, backup = pe_writer.patch_file(target_path, info, new_bytes)
+            if guard_process:
+                self._ensure_target_stopped(target_path)
+            ok, msg, backup = pe_writer.patch_file(
+                target_path, info, new_bytes, clear_disk_cache=clear_disk_cache)
         except Exception as exc:
             return fail_and_restore(f'Patch backend raised: {exc}')
         if not ok:
-            result = fail_and_restore(msg)
+            lower_msg = str(msg).lower()
+            allow_restore = ('restore failed' in lower_msg or 'restoration failed' in lower_msg
+                             or 'manual recovery' in lower_msg)
+            result = fail_and_restore(msg, allow_restore=allow_restore)
             if result.get('restored'):
                 state = ('pre-write image restored' if result.get('written') else 'target unchanged')
                 result['error'] = f'{msg} — {state}'
@@ -897,7 +1279,8 @@ class Api:
             self._pools = refreshed_pools
         except Exception as exc:
             return fail_and_restore(
-                f'Independent on-disk verification failed for {target_path}: {exc}')
+                f'Independent on-disk verification failed for {target_path}: {exc}',
+                allow_restore=True)
 
         name = info.get('name') or info.get('path') or 'resource'
         self._log('warn', f'Disk-verified {name} in {target_path} — SHA-256 {before_hash[:12]} → {after_hash[:12]} — {msg}; emulator runtime was not tested')

@@ -16,6 +16,8 @@ const S = {
   scanRunning: false,
   extracting: false,
   patching: false,
+  rebuilding: false,
+  stripping: false,
   binaryLoaded: false,
   binaryPath: '',
   binaryName: '',
@@ -812,6 +814,7 @@ function requireBinaryLoaded() {
 }
 async function stripAot() {
   if (S.stripping) return toast('A Strip AOT run is already in progress…');
+  if (S.patching || S.rebuilding) return toast('Wait for the current binary write to finish…');
   if (!requireBinaryLoaded()) return;
   const file = $('#binName').textContent;
   const target = $('#binSub').textContent || file;
@@ -845,6 +848,7 @@ function parseTabId(id) {
 }
 async function patchSelected() {
   if (S.patching) return toast('A patch is already running…');
+  if (S.rebuilding || S.stripping) return toast('Wait for the current binary write to finish…');
   const t = S.tabs.find(x => x.id === S.activeTab);
   const ref = t && parseTabId(t.id);
   if (!t || !ref || (t.kind !== 'qml' && t.kind !== 'text')) {
@@ -855,8 +859,8 @@ async function patchSelected() {
   const target = $('#binSub').textContent || file;
   const ok = await confirmDialog({
     title: 'Patch into binary', ok: 'Patch',
-    body: `Write ${t.title} into the selected executable at its exact path: ${target}. The backend verifies the resource bytes and PE/resource structure on disk, then refreshes only matching QML runtime caches. It does not launch BlueStacks or verify runtime behavior.`,
-    note: t.dirty ? 'A .bak is kept · close BlueStacks before writing · locked targets are refused with no reboot replacement' : 'Tab looks unmodified — the engine will verify the existing content and preserve the backup',
+    body: `Write ${t.title} into the selected executable at its exact path: ${target}. The backend checks that the target process is stopped, verifies the resource bytes and PE/resource structure, and refreshes only matching QML runtime caches. It does not launch the target application or verify runtime behavior.`,
+    note: t.dirty ? 'The target process must be closed · running images are refused · a .bak is kept before the atomic write' : 'Tab looks unmodified — the engine will verify the existing content and preserve the backup',
   });
   if (!ok) return;
 
@@ -914,49 +918,77 @@ async function patchSelected() {
 }
 async function rebuildAll() {
   if (S.rebuilding) return toast('Rebuild already running…');
+  if (S.patching || S.stripping) return toast('Wait for the current binary write to finish…');
   const file = $('#binName').textContent;
   const target = $('#binSub').textContent || file;
   const dirty = S.tabs.filter(t => (t.kind === 'qml' || t.kind === 'text') && t.dirty && parseTabId(t.id));
-  if (!dirty.length) return toast('No modified tabs — edit a QML/JS resource, then Rebuild (Ctrl+F7) patches those resources');
+  if (!dirty.length) return toast('No modified tabs — edit a QML/JS resource, then Rebuild (Ctrl+F7)');
+  const edits = dirty.map(t => {
+    const ref = parseTabId(t.id);
+    const content = t.id === S.activeTab ? $('#editArea').value : (t.cache && t.cache.text);
+    return { pool_index: ref.poolIdx, file_index: ref.fileIdx, content: content == null ? '' : content };
+  });
   const ok = await confirmDialog({
-    title: 'Patch edited resources', ok: `Patch ${dirty.length}`,
-    body: `Write ${dirty.length} edited resource(s) into ${target} and invalidate only their matching Qt runtime caches. Unrelated compiled QML/JS units will be left intact.`,
-    note: 'Each resource is committed and disk-verified separately; if a later write fails, earlier successful edits remain. Runtime launch is not tested. Close BlueStacks first; locked targets are refused with no reboot replacement.',
+    title: 'Rebuild edited resources', ok: `Rebuild ${dirty.length}`,
+    body: `Prepare ${dirty.length} resource edit(s) in a temporary copy, validate every edited resource and the PE/resource structure, then commit the finished image to ${target} once. Only matching QML runtime caches are invalidated.`,
+    note: 'Keep the target application closed. If staging or verification fails, the original target stays unchanged. A .bak is kept before the single commit. Disk checks do not prove emulator startup.',
   });
   if (!ok) return;
-  S.rebuilding = true; $('#toolRebuild').classList.add('busy');
-  const results = [];
-  for (const t of dirty) {
-    const ref = parseTabId(t.id);
-    const content = (t.id === S.activeTab ? $('#editArea').value : (t.cache && t.cache.text)) || '';
-    try {
-      const r = await rpc('patch_resource', ref.poolIdx, ref.fileIdx, content);
-      if (r && r.ok && r.diskVerified) {
-        t.dirty = false; if (t.cache) t.cache.text = content;
-        results.push([t.title, true]);
-        logLine('ok', `Disk-verified ${t.title} in ${r.target || file} — ${r.msg}${r.afterSha256 ? ' · SHA-256 ' + r.afterSha256 : ''}`);
-      } else {
-        results.push([t.title, false]);
-        logLine('err', `Rebuild did not verify ${t.title} — ${(r && r.error) || 'backend did not confirm resource bytes from disk'}`);
-      }
-    } catch (e) {
-      results.push([t.title, false]); logLine('err', `Rebuild failed on ${t.title} — ${e.message}`);
+
+  S.rebuilding = true;
+  const button = $('#toolRebuild');
+  button.disabled = true;
+  button.classList.add('busy');
+  $('#toolStatus').textContent = 'REBUILDING…';
+  $('#stPill').textContent = 'REBUILDING';
+  $('#stPill').className = 'st-pill busy';
+  $('#stMsg').textContent = `Staging and validating ${dirty.length} resource edit(s)…`;
+  $('#sideFoot').textContent = `Rebuilding ${target} — original remains untouched until final commit…`;
+  logLine('info', `Transactional rebuild started for ${dirty.length} resource(s) → ${target}`);
+
+  try {
+    const r = await rpc('rebuild_resources', edits);
+    if (r && r.ok && r.diskVerified) {
+      dirty.forEach((t, index) => {
+        t.dirty = false;
+        t.cache = t.cache || {};
+        t.cache.text = edits[index].content;
+      });
+      renderTabs();
+      const details = `${r.msg || 'all edited resources verified'}${r.backup ? ' · backup: ' + r.backup : ''}`;
+      const status = `Disk-verified ${dirty.length} resource(s); runtime not tested — ${target}`;
+      $('#toolStatus').textContent = 'DISK ONLY';
+      $('#stPill').textContent = 'DISK ONLY';
+      $('#stPill').className = 'st-pill warn';
+      $('#stMsg').textContent = status;
+      $('#sideFoot').textContent = status;
+      toast(r.written === false ? 'No binary changes needed' : 'Rebuild disk-verified; runtime not tested');
+      logLine('warn', `${details} — target: ${r.target || target}${r.afterSha256 ? ' · SHA-256 ' + r.afterSha256 : ''}; one atomic commit; emulator launch was not tested`);
+      if (r.written !== false) startScan(r.target || target);
+    } else {
+      const error = (r && r.error) || 'The backend did not verify the rebuild candidate.';
+      $('#toolStatus').textContent = 'REBUILD FAILED';
+      $('#stPill').textContent = 'REBUILD FAILED';
+      $('#stPill').className = 'st-pill error';
+      $('#stMsg').textContent = error;
+      $('#sideFoot').textContent = error;
+      toast('Rebuild failed — edits remain open; see Output');
+      logLine('err', `Transactional rebuild refused for ${r && r.target || target}: ${error}`);
     }
+  } catch (e) {
+    const error = e && e.message ? e.message : String(e || 'unknown error');
+    $('#toolStatus').textContent = 'REBUILD FAILED';
+    $('#stPill').textContent = 'REBUILD FAILED';
+    $('#stPill').className = 'st-pill error';
+    $('#stMsg').textContent = error;
+    $('#sideFoot').textContent = error;
+    toast('Rebuild failed — see Output');
+    logLine('err', `Transactional rebuild request failed for ${target}: ${error}`);
+  } finally {
+    S.rebuilding = false;
+    button.disabled = false;
+    button.classList.remove('busy');
   }
-  renderTabs();
-  $('#toolRebuild').classList.remove('busy'); S.rebuilding = false;
-  const okN = results.filter(r => r[1]).length;
-  const complete = okN === results.length;
-  if (complete) {
-    const status = `Disk resources verified (${okN}/${results.length}); runtime not tested — restart BlueStacks and test ${target}`;
-    toast(`Rebuild disk-verified — ${okN}/${results.length}; runtime not tested`);
-    logLine('warn', `${status}. A .bak backup is available if the emulator fails to start.`);
-  } else {
-    const status = `Rebuild incomplete (${okN}/${results.length} disk-verified); runtime not tested. Earlier successful edits may remain in ${target}`;
-    toast(`Rebuild incomplete — ${okN}/${results.length}; inspect Output before launching`);
-    logLine('err', `${status}. Restore ${target}.bak if needed.`);
-  }
-  try { const p = await rpc('current_path'); if (p && p.path) startScan(p.path); } catch (_) {}
 }
 function selectAllAction() {
   const editorPage = $('#pageEditor');
@@ -1495,7 +1527,7 @@ function boot() {
   loadSettings(); saveSettings(); bindAll(); renderRecent(); applyTheme(S.settings.theme); applyPanelVisibility();
   S.tabs = [{ id: 'welcome', kind: 'welcome', title: 'Welcome' }];
   activateTab('welcome');
-  logLine('info', 'NexaResource IDE v3.3.0 ready. Open a Qt binary to begin.');
+  logLine('info', 'NexaResource IDE v3.3.1 ready. Open a Qt binary to begin.');
   let bridgeAttempt = 0;
   (function checkBridge() {
     const bridge = window.pywebview && window.pywebview.api;
