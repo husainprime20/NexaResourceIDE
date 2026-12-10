@@ -714,11 +714,17 @@ def extract_pool_resources(file_path, pool_info, output_dir):
     """
     Extract all resources from a pool and save to output_dir.
     """
-    pe = pefile.PE(file_path)
     with open(file_path, "rb") as f:
         data = f.read()
 
-    sections = get_pe_sections(pe)
+    # Parse the already-loaded bytes instead of memory-mapping the executable.
+    # A file-backed pefile.PE keeps its mmap alive until close(); leaving that
+    # handle open prevents Windows from removing or replacing the target image.
+    pe = pefile.PE(data=data, fast_load=True)
+    try:
+        sections = get_pe_sections(pe)
+    finally:
+        pe.close()
 
     def parse_val(v):
         if isinstance(v, str) and v.startswith('0x'):
@@ -1198,11 +1204,16 @@ def scan_resources(file_path):
     Returns list of pools with their extracted files.
     """
     pools = find_registered_pools(file_path)
-    pe = pefile.PE(file_path)
     with open(file_path, "rb") as f:
         data = f.read()
 
-    sections = get_pe_sections(pe)
+    # The resource bytes are already in memory; do not leave pefile's mmap of
+    # the executable open on Windows, where it can block a later atomic patch.
+    pe = pefile.PE(data=data, fast_load=True)
+    try:
+        sections = get_pe_sections(pe)
+    finally:
+        pe.close()
 
     results = []
     for pool in pools:

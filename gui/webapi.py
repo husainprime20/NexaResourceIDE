@@ -344,13 +344,20 @@ class Api:
             with open(path, 'rb') as fh:
                 self._data = fh.read()
             arch = 'unknown'
+            pe = None
             try:
                 import pefile
-                pe = pefile.PE(path, fast_load=True)
+                # Parse the bytes already loaded above. File-backed pefile.PE
+                # objects own an mmap that can block Windows replacement of the
+                # selected executable until explicitly closed.
+                pe = pefile.PE(data=self._data, fast_load=True)
                 arch = {0x14c: 'x86', 0x8664: 'x64', 0xaa64: 'arm64', 0x1c0: 'arm', 0x200: 'ia64'}.get(
                     pe.FILE_HEADER.Machine, hex(pe.FILE_HEADER.Machine))
             except Exception:
                 arch = 'unknown'
+            finally:
+                if pe is not None:
+                    pe.close()
             with self._lock:
                 self._scan.update(progress=38, msg='Scanning for Qt resource pools…', arch=arch)
             self._log('info', 'Scanning for registered qres pools (v1/v2/v3)…')
