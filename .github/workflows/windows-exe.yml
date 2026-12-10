@@ -70,7 +70,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NexaResourceIDE-Windows-3.2.0
+          name: NexaResourceIDE-Windows-3.3.0
           path: dist/NexaResourceIDE.exe
           if-no-files-found: error
           retention-days: 30

@@ -18,7 +18,11 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
 - **Frameless glass window** — custom title bar, near-black gradient,
   translucent blurred cards, ambient rain-on-glass canvas FX, custom glow
   cursor and a settings popup (rain / light bands / edge comet / cursor
-  spotlight / reduced-motion toggle).
+  spotlight / reduced-motion toggle that also respects the OS preference).
+- **Responsive workspace** — Explorer and Inspector widths are independently
+  resizable by dragging their dividers or using arrow keys; sizes persist.
+  The editor gets the remaining space, with responsive sizing at compact
+  desktop resolutions.
 - **Menu bar + toolbar** — File / Edit / View / Themes / Tools / Help with a
   known keymap, plus one-click toolbar for open, re-scan, filter, extract,
   save-patch-as and a prominent **Rebuild** action.
@@ -28,8 +32,8 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
 - **Binary loading** — open a PE file (Ctrl+O or drag & drop); scanned on a
   background thread with live Output-panel logging and PE architecture
   detection. Resource decoding, extraction and text editing have no arbitrary
-  50 MB / 512 KB byte caps; only lightweight SVG snippets and hex previews are
-  truncated for display.
+  50 MB / 512 KB byte caps. The inspector's small hex preview stays lightweight;
+  the dedicated Hex workspace reads larger files in bounded pages.
 - **Pool browser** — every Qt resource pool found in the image is listed with
   version, file count, payload size and a deterministic sparkline.
 - **Resource tree** — collapsible directory tree with instant `/`-filter,
@@ -40,8 +44,12 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
     over a highlighted layer) with one-click “Save patch as…”
   - Images (PNG/JPG/GIF/WEBP/BMP/ICO) — inline checkerboard viewer
   - SVG — rendered inline
-  - Binary — hex view (colorized offsets / ASCII gutter)
+  - **Hex workspace** — open the loaded PE or any selected resource as bytes;
+    4 KiB paged rows show absolute offsets, hexadecimal bytes and ASCII, with
+    go-to-offset navigation and next/previous find across the complete file.
+    Search supports hex patterns (for example `DE AD BE EF`) and UTF-8 text.
   - Always-on inspector card: type chip, properties table, 96-byte hex preview
+    and a one-click **Hex view** action
 - **Patch & Rebuild** — edits are tracked per tab (dirty dot). `F7` writes
   the active resource into the selected executable; `Ctrl+F7` / **Rebuild**
   writes each edited tab and refreshes only matching Qt QML runtime caches.
@@ -151,9 +159,9 @@ python run_gui.py --legacy-qt
 
 **Option A — pre-built (CI):** every push to the development branch runs
 `.github/workflows/windows-exe.yml` on `windows-latest`. Grab the
-`NexaResourceIDE-Windows-3.2.0` artifact from the **Windows EXE** workflow run
+`NexaResourceIDE-Windows-3.3.0` artifact from the **Windows EXE** workflow run
 (GitHub → Actions). It contains a single, windowed `NexaResourceIDE.exe`
-(icon, version metadata 3.2.0.0). The frozen exe boots the webview UI;
+(icon, version metadata 3.3.0.0). The frozen exe boots the webview UI;
 `--version` prints and exits without opening a window (used by CI).
 
 **Option B — local build:** on a Windows machine with Python 3.9+:
@@ -179,12 +187,17 @@ branded multi-resolution `assets/icon.ico`, and embedded file metadata from
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+O` | Open binary |
+| `Ctrl+Shift+H` | Open the loaded binary in Hex view |
+| `Ctrl+F` | Filter resources, or find in the active Hex tab |
+| `F3` / `Shift+F3` | Find next / previous in Hex view |
 | `F5` | Analyze / rescan current binary |
-| `Ctrl+F` or `Ctrl+/` | Focus the resource filter |
+| `Ctrl+/` | Focus the resource filter |
 | `Ctrl+K` | Command palette |
 | `Ctrl+S` | “Save a copy…” of the active editor |
+| `F7` / `Ctrl+F7` | Patch active resource / Rebuild edited resources |
 | `Ctrl+W` | Close the active tab |
-| `Ctrl+`\` | Toggle the bottom dock |
+| `Ctrl+\`` | Toggle the bottom dock |
+| `Ctrl+1` / `Ctrl+2` | Toggle Explorer / Inspector |
 | `Esc` | Close palette / settings / modal |
 
 ## Layout

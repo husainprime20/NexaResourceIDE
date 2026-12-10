@@ -16,6 +16,9 @@ const S = {
   scanRunning: false,
   extracting: false,
   patching: false,
+  binaryLoaded: false,
+  binaryPath: '',
+  binaryName: '',
   recent: [],
 };
 const $ = (s, r) => (r || document).querySelector(s);
@@ -67,6 +70,12 @@ function termLine(msg, cls) {
 
 /* ───────────────────────── settings ───────────────────────── */
 const SET_KEY = 'nexaresource.settings';
+const motionMedia = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+function reducedMotionActive() { return !!S.settings.motion || !!(motionMedia && motionMedia.matches); }
+function applyMotionPreference() {
+  document.body.classList.toggle('reduce-motion', reducedMotionActive());
+  syncMotionLoops();
+}
 function loadSettings() {
   try { Object.assign(S.settings, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (_) {}
   try { S.recent = JSON.parse(localStorage.getItem('nexaresource.recent') || '[]'); } catch (_) { S.recent = []; }
@@ -78,6 +87,7 @@ function saveSettings() {
   $('#setComet').classList.toggle('on', S.settings.comet);
   $('#setSpot').classList.toggle('on', S.settings.spot);
   $('#setMotion').classList.toggle('on', S.settings.motion);
+  applyMotionPreference();
   $('#panel').style.opacity = S.settings.bands ? .55 : 0;
 }
 
@@ -92,12 +102,77 @@ function applyTheme(name) {
   logLine('info', 'Theme — ' + THEME_NAMES[S.settings.theme]);
 }
 const PANEL_CMD = { toggleExplorer: 'showExplorer', toggleInspector: 'showInspector', toggleDock: 'showDock' };
+const PANE_CONFIG = {
+  explorerWidth: { css: '--explorer-width', selector: '#side', handle: '#resizeExplorer', min: 220, max: 480, fromRight: false },
+  inspectorWidth: { css: '--inspector-width', selector: '#insp', handle: '#resizeInspector', min: 240, max: 520, fromRight: true },
+};
+function setPaneWidth(key, width) {
+  const cfg = PANE_CONFIG[key]; if (!cfg) return;
+  const value = Math.max(cfg.min, Math.min(cfg.max, Math.round(width)));
+  S.settings[key] = value;
+  const app = $('#app'); if (app) app.style.setProperty(cfg.css, value + 'px');
+  const handle = $(cfg.handle); if (handle) handle.setAttribute('aria-valuenow', String(value));
+}
 function applyPanelVisibility() {
   document.body.classList.toggle('hide-explorer', !S.settings.showExplorer);
   document.body.classList.toggle('hide-inspector', !S.settings.showInspector);
   document.body.classList.toggle('hide-dock', !S.settings.showDock);
+  const app = $('#app');
+  if (app) Object.entries(PANE_CONFIG).forEach(([key, cfg]) => {
+    const value = Number(S.settings[key]);
+    if (Number.isFinite(value) && value >= cfg.min && value <= cfg.max) app.style.setProperty(cfg.css, value + 'px');
+    const handle = $(cfg.handle), pane = $(cfg.selector);
+    if (handle) {
+      handle.setAttribute('aria-valuemin', String(cfg.min));
+      handle.setAttribute('aria-valuemax', String(cfg.max));
+      const current = Number(S.settings[key]) || (pane ? pane.getBoundingClientRect().width : cfg.min);
+      handle.setAttribute('aria-valuenow', String(Math.round(current)));
+    }
+  });
   Object.keys(PANEL_CMD).forEach(cmd => $$(`[data-cmd="${cmd}"]`).forEach(b => b.classList.toggle('on', !!S.settings[PANEL_CMD[cmd]])));
   try { localStorage.setItem(SET_KEY, JSON.stringify(S.settings)); } catch (_) {}
+}
+function bindPaneResizers() {
+  Object.entries(PANE_CONFIG).forEach(([key, cfg]) => {
+    const handle = $(cfg.handle); if (!handle) return;
+    handle.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || !e.isPrimary) return;
+      e.preventDefault();
+      const pane = $(cfg.selector), startX = e.clientX;
+      const startWidth = pane ? pane.getBoundingClientRect().width : cfg.min;
+      const pointerId = e.pointerId;
+      handle.classList.add('dragging'); document.body.classList.add('resizing');
+      try { handle.setPointerCapture(pointerId); } catch (_) {}
+      const move = event => {
+        if (event.pointerId !== pointerId) return;
+        const delta = event.clientX - startX;
+        setPaneWidth(key, startWidth + (cfg.fromRight ? -delta : delta));
+      };
+      const finish = event => {
+        if (event.pointerId !== undefined && event.pointerId !== pointerId) return;
+        handle.classList.remove('dragging'); document.body.classList.remove('resizing');
+        handle.removeEventListener('pointermove', move);
+        handle.removeEventListener('pointerup', finish);
+        handle.removeEventListener('pointercancel', finish);
+        saveSettings();
+      };
+      handle.addEventListener('pointermove', move);
+      handle.addEventListener('pointerup', finish);
+      handle.addEventListener('pointercancel', finish);
+    });
+    handle.addEventListener('keydown', e => {
+      const step = e.shiftKey ? 36 : 12;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const pane = $(cfg.selector), current = Number(S.settings[key]) || (pane ? pane.getBoundingClientRect().width : cfg.min);
+        const direction = e.key === 'ArrowRight' ? 1 : -1;
+        setPaneWidth(key, current + direction * step * (cfg.fromRight ? -1 : 1));
+        saveSettings();
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault(); setPaneWidth(key, e.key === 'Home' ? cfg.min : cfg.max); saveSettings();
+      }
+    });
+  });
 }
 function togglePanel(key) { S.settings[key] = !S.settings[key]; applyPanelVisibility(); }
 function pushRecent(name, path) {
@@ -169,7 +244,13 @@ async function pollBridge() {
     }
     S.pools = sc.pools || [];
     S.poolIdx = -1; S.files = []; S.selFile = -1;
-    S.binaryLoaded = true; S.arch = sc.arch || 'unknown';
+    S.binaryLoaded = true; S.binaryPath = sc.filePath || S.binaryPath; S.binaryName = sc.fileName || fileName(S.binaryPath); S.arch = sc.arch || 'unknown';
+    const binaryHexTab = S.tabs.find(x => x.id === 'binary:hex');
+    if (binaryHexTab) {
+      assignHexSource(binaryHexTab, { kind: 'binary', binary_path: S.binaryPath });
+      binaryHexTab.title = `${fileName(S.binaryName || S.binaryPath)} · Hex`;
+      if (S.activeTab === binaryHexTab.id) activateTab(binaryHexTab.id);
+    }
     renderPools(); updateCounts(); setReady(`Loaded ${sc.fileName} — ${S.pools.length} pool(s)`);
     $('#binName').textContent = sc.fileName || 'binary';
     $('#binSub').textContent = sc.filePath || '';
@@ -405,7 +486,43 @@ function openResourceTab(payload) {
   const kind = payload.kind === 'image' ? 'image' : (payload.kind === 'hex' ? 'hex' : 'qml');
   if (!t) { t = { id, kind, title: fname.length > 26 ? fname.slice(0, 24) + '…' : fname, cache: payload, dirty: false }; S.tabs.push(t); }
   else { t.cache = payload; t.kind = kind; }
+  if (kind === 'hex') {
+    assignHexSource(t, resourceHexSource(S.poolIdx, S.selFile));
+    if (!Number.isFinite(t.hexOffset)) t.hexOffset = 0;
+  }
   activateTab(id);
+}
+function openSelectedHex() {
+  if (S.poolIdx < 0 || S.selFile < 0) return toast('Select a resource first');
+  const file = S.files[S.selFile]; if (!file) return toast('Selected resource is no longer available');
+  const id = `res:${S.poolIdx}:${S.selFile}`;
+  let t = S.tabs.find(x => x.id === id);
+  if (!t) {
+    const title = fileName(file.path || file.name || 'resource');
+    t = { id, kind: 'hex', title: title.length > 26 ? title.slice(0, 24) + '…' : title,
+          cache: { name: title, size: file.size || 0 }, dirty: false, hexOffset: 0 };
+    S.tabs.push(t);
+  }
+  t.kind = 'hex'; assignHexSource(t, resourceHexSource(S.poolIdx, S.selFile));
+  if (!Number.isFinite(t.hexOffset)) t.hexOffset = 0;
+  activateTab(id);
+  logLine('info', `Opened ${file.path || file.name} in Hex view`);
+}
+function openBinaryHex() {
+  if (!S.binaryLoaded || !S.binaryPath) return toast('Open a binary first');
+  let t = S.tabs.find(x => x.id === 'binary:hex');
+  const source = { kind: 'binary', binary_path: S.binaryPath };
+  if (!t) {
+    const title = `${fileName(S.binaryName || S.binaryPath)} · Hex`;
+    t = { id: 'binary:hex', kind: 'hex', title, source, cache: null, dirty: false, hexOffset: 0 };
+    S.tabs.push(t);
+  } else {
+    assignHexSource(t, source);
+    t.title = `${fileName(S.binaryName || S.binaryPath)} · Hex`;
+  }
+  t.kind = 'hex';
+  activateTab(t.id);
+  logLine('info', `Opened ${S.binaryName || fileName(S.binaryPath)} in Hex view`);
 }
 function paintEditor(t) {
   const c = t.cache; if (!c) return;
@@ -438,13 +555,163 @@ function paintImage(t) {
   $('#imgView').src = c.dataUrl || '';
   $('#imgMeta').textContent = `${c.name || ''} — ${fmtBytes(c.size || 0)}`;
 }
-function paintHex(t) { $('#hexView').innerHTML = colorizeHex(t.cache && t.cache.dump || ''); }
-function colorizeHex(dump) {
-  return esc(dump).split('\n').map(line => {
-    const m = line.match(/^([0-9a-fA-F]+):(.*?)(  .*)?$/);
-    if (!m) return `<span class="hc">${line}</span>`;
-    return `<span class="ho">${m[1]}</span>:<span class="ha">${m[2]}</span><span class="hc">${m[3] || ''}</span>`;
-  }).join('\n');
+const HEX_PAGE_SIZE = 4096;
+function resourceHexSource(poolIndex, fileIndex) {
+  const file = S.files[fileIndex] || {};
+  return { kind: 'resource', binary_path: S.binaryPath || '', pool_index: poolIndex,
+           file_index: fileIndex, node_index: Number(file.node_index ?? -1),
+           path: file.path || file.name || '' };
+}
+function assignHexSource(tab, source) {
+  const old = tab.source || {};
+  const changed = old.kind !== source.kind || old.binary_path !== source.binary_path
+    || old.pool_index !== source.pool_index || old.file_index !== source.file_index
+    || old.node_index !== source.node_index || old.path !== source.path;
+  tab.source = source;
+  if (changed) {
+    tab.hexOffset = 0; tab.hexBytes = null; tab.hexDataOffset = null;
+    tab.hexSize = null; tab.hexName = ''; tab.hexPath = '';
+    tab.hexLastMatch = null; tab.hexMatchLength = 0; tab.hexLastQuery = null;
+  }
+}
+function formatHexOffset(value) { return '0x' + Math.max(0, Number(value) || 0).toString(16).toUpperCase().padStart(8, '0'); }
+function parseHexOffset(value) {
+  const text = String(value || '').trim();
+  if (!text) return NaN;
+  const base = /^0x/i.test(text) || /[a-f]/i.test(text) ? 16 : 10;
+  const parsed = Number.parseInt(text.replace(/^0x/i, ''), base);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : NaN;
+}
+function hexFindStatus(message, kind) {
+  const status = $('#hexFindStatus');
+  status.textContent = message || '—';
+  status.classList.toggle('good', kind === 'good');
+  status.classList.toggle('bad', kind === 'bad');
+}
+function paintHex(t) {
+  if (!t.source) t.source = { kind: 'binary', binary_path: S.binaryPath || '' };
+  $('#hexFindInput').value = t.hexQuery || '';
+  $('#hexSearchMode').value = t.hexMode || 'hex';
+  $('#hexTargetName').textContent = t.hexName || t.title || 'Hex view';
+  $('#hexTargetMeta').textContent = t.hexPath || t.source.path || S.binaryPath || 'Opened file';
+  $('#hexOffsetInput').value = formatHexOffset(t.hexOffset || 0);
+  if (Number.isInteger(t.hexLastMatch)) hexFindStatus(formatHexOffset(t.hexLastMatch), 'good');
+  else hexFindStatus(t.hexQuery ? 'Ready' : '—');
+  if (t.hexBytes && t.hexDataOffset === (t.hexOffset || 0)) renderHexPage(t);
+  else loadHexPage(t, t.hexOffset || 0);
+}
+async function loadHexPage(t, offset) {
+  const requestedOffset = Math.max(0, Math.floor((Number(offset) || 0) / HEX_PAGE_SIZE) * HEX_PAGE_SIZE);
+  const requestId = (t.hexRequestId || 0) + 1;
+  t.hexRequestId = requestId;
+  t.hexOffset = requestedOffset;
+  if (S.activeTab === t.id) {
+    $('#hexView').innerHTML = '<div class="hex-empty">Reading bytes…</div>';
+    $('#hexPageInfo').textContent = `Reading ${formatHexOffset(requestedOffset)}…`;
+  }
+  try {
+    const result = await rpc('hex_read', t.source, requestedOffset, HEX_PAGE_SIZE);
+    if (requestId !== t.hexRequestId) return;
+    if (!result || !result.ok) throw new Error((result && result.error) || 'Hex data unavailable');
+    const decoded = atob(result.data || '');
+    const bytes = new Uint8Array(decoded.length);
+    for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i);
+    t.hexBytes = bytes; t.hexDataOffset = result.offset; t.hexOffset = result.offset;
+    t.hexSize = result.size; t.hexName = result.name || t.title; t.hexPath = result.path || '';
+    if (S.activeTab === t.id) {
+      $('#hexTargetName').textContent = t.hexName;
+      $('#hexTargetMeta').textContent = `${t.hexPath || 'Opened file'} · ${fmtBytes(t.hexSize)}`;
+      renderHexPage(t);
+    }
+  } catch (error) {
+    if (requestId !== t.hexRequestId) return;
+    t.hexBytes = null;
+    if (S.activeTab === t.id) {
+      $('#hexView').innerHTML = `<div class="hex-empty">${esc(error.message || 'Hex data unavailable')}</div>`;
+      $('#hexPageInfo').textContent = 'Unable to read this file';
+      $('#hexFoot').textContent = 'Check that the file or selected resource is still available, then reopen it.';
+      hexFindStatus('Unavailable', 'bad');
+    }
+  }
+}
+function renderHexPage(t) {
+  const view = $('#hexView'), bytes = t.hexBytes || new Uint8Array(0);
+  if (!bytes.length) view.innerHTML = '<div class="hex-empty">This file is empty.</div>';
+  else {
+    let html = '';
+    for (let row = 0; row < bytes.length; row += 16) {
+      const absolute = t.hexDataOffset + row;
+      const rowEnd = Math.min(row + 16, bytes.length);
+      let hex = '', ascii = '', rowHasMatch = false;
+      for (let i = row; i < rowEnd; i++) {
+        const address = t.hexDataOffset + i;
+        const hit = Number.isInteger(t.hexLastMatch) && address >= t.hexLastMatch && address < t.hexLastMatch + (t.hexMatchLength || 0);
+        if (hit) rowHasMatch = true;
+        const byteClass = hit ? ' hex-byte hit' : ' hex-byte';
+        const asciiClass = hit ? 'hex-ascii-byte hit' : 'hex-ascii-byte';
+        hex += `<span class="${byteClass.trim()}">${bytes[i].toString(16).toUpperCase().padStart(2, '0')}</span>`;
+        const ch = bytes[i] >= 32 && bytes[i] < 127 ? String.fromCharCode(bytes[i]) : '.';
+        ascii += `<span class="${asciiClass}">${esc(ch)}</span>`;
+      }
+      html += `<div class="hex-row${rowHasMatch ? ' match-start' : ''}" role="row" data-offset="${absolute}"><span class="hex-offset" role="rowheader">${formatHexOffset(absolute).slice(2)}</span><span class="hex-bytes" role="gridcell">${hex}</span><span class="hex-ascii" role="gridcell">${ascii}</span></div>`;
+    }
+    view.innerHTML = html;
+  }
+  const start = t.hexDataOffset || 0, end = start + bytes.length;
+  const endLabel = bytes.length ? formatHexOffset(end - 1) : formatHexOffset(start);
+  $('#hexPageInfo').textContent = `${formatHexOffset(start)} – ${endLabel} · ${fmtBytes(bytes.length)} of ${fmtBytes(t.hexSize || 0)}`;
+  $('#hexOffsetInput').value = formatHexOffset(start);
+  $('#hexPagePrev').disabled = start <= 0;
+  $('#hexPageNext').disabled = end >= (t.hexSize || 0) || !bytes.length;
+  $('#hexFoot').textContent = `Showing ${fmtNum(start)}–${fmtNum(Math.max(start, end - 1))} of ${fmtNum(t.hexSize || 0)} bytes · Find searches the complete opened file.`;
+}
+async function findHex(direction) {
+  const t = S.tabs.find(x => x.id === S.activeTab && x.kind === 'hex');
+  if (!t || !t.source) return toast('Open a file in Hex view first');
+  const query = $('#hexFindInput').value;
+  const mode = $('#hexSearchMode').value || 'hex';
+  t.hexQuery = query; t.hexMode = mode;
+  if (!query.trim()) { hexFindStatus('Enter a value', 'bad'); $('#hexFindInput').focus(); return; }
+  const sameQuery = t.hexLastQuery === query && t.hexLastMode === mode && Number.isInteger(t.hexLastMatch);
+  if (!sameQuery) { t.hexLastMatch = null; t.hexMatchLength = 0; if (t.hexBytes) renderHexPage(t); }
+  const size = Number(t.hexSize) || 0;
+  let start;
+  if (sameQuery) {
+    start = direction >= 0 ? (t.hexLastMatch + 1 >= size ? 0 : t.hexLastMatch + 1)
+                            : (t.hexLastMatch <= 0 ? size : t.hexLastMatch - 1);
+  } else {
+    start = direction >= 0 ? (t.hexOffset || 0) : Math.min(size, (t.hexOffset || 0) + HEX_PAGE_SIZE);
+  }
+  hexFindStatus('Searching…');
+  try {
+    const result = await rpc('hex_search', t.source, query, mode, start, direction);
+    if (!result || !result.ok) throw new Error((result && result.error) || 'Search failed');
+    t.hexLastQuery = query; t.hexLastMode = mode;
+    if (!result.found) {
+      t.hexLastMatch = null; t.hexMatchLength = 0;
+      hexFindStatus('No match', 'bad');
+      return;
+    }
+    t.hexLastMatch = result.offset; t.hexMatchLength = result.length || 1;
+    hexFindStatus(`${result.wrapped ? 'Wrapped · ' : ''}${formatHexOffset(result.offset)}`, 'good');
+    await loadHexPage(t, result.offset);
+    if (S.activeTab === t.id) {
+      const row = $(`.hex-row[data-offset="${Math.floor(result.offset / 16) * 16}"]`, $('#hexView'));
+      if (row) row.scrollIntoView({ block: 'center' });
+    }
+  } catch (error) { hexFindStatus(error.message || 'Search failed', 'bad'); }
+}
+function navigateHexPage(direction) {
+  const t = S.tabs.find(x => x.id === S.activeTab && x.kind === 'hex'); if (!t) return;
+  const target = Math.max(0, Math.min(Math.max(0, (t.hexSize || 0) - 1), (t.hexOffset || 0) + direction * HEX_PAGE_SIZE));
+  loadHexPage(t, target);
+}
+function goToHexOffset() {
+  const t = S.tabs.find(x => x.id === S.activeTab && x.kind === 'hex'); if (!t) return;
+  const offset = parseHexOffset($('#hexOffsetInput').value);
+  if (!Number.isFinite(offset)) { hexFindStatus('Invalid offset', 'bad'); return; }
+  if (Number.isFinite(t.hexSize) && offset > t.hexSize) { hexFindStatus('Offset is past end', 'bad'); return; }
+  loadHexPage(t, offset);
 }
 async function openSelected() {
   if (S.poolIdx < 0 || S.selFile < 0) return toast('Select a resource first');
@@ -459,6 +726,8 @@ async function openSelected() {
 /* ───────────────────────── command palette ───────────────────────── */
 const COMMANDS = [
   { t: 'Open binary…', d: 'Pick a PE file with Qt resources', k: 'Ctrl+O', ico: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>', run: () => startScan(null) },
+  { t: 'Open loaded binary in Hex view', d: 'Browse bytes and search the complete executable', k: 'Ctrl+Shift+H', ico: '<path d="M4 5h16M4 12h16M4 19h16"/><path d="M8 3v4M16 10v4M10 17v4"/>', run: () => openBinaryHex() },
+  { t: 'Find in active Hex tab', d: 'Search hexadecimal bytes or UTF-8 text', k: 'F3', ico: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>', run: () => { if (S.activeTab && S.tabs.some(x => x.id === S.activeTab && x.kind === 'hex')) $('#hexFindInput').focus(); else toast('Open a file in Hex view first'); } },
   { t: 'Rescan current binary', d: 'Re-run pool detection (F5)', k: 'F5', ico: '<path d="M21 12a9 9 0 1 1-2.6-6.3M21 3v6h-6"/>', run: () => rescan() },
   { t: 'Extract all resources', d: 'Dump every payload to a folder', k: '', ico: '<path d="M12 3v12M8 7l4-4 4 4M4 17v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>', run: () => extractAll() },
   { t: 'Save patch as…', d: 'Export the active document (Ctrl+S)', k: 'Ctrl+S', ico: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>', run: () => saveEditorCopy() },
@@ -711,12 +980,12 @@ function openSettingsAbout() {
   const s = $('#settings');
   if (!s.classList.contains('on')) toggleSettings(); else refreshLive();
   const body = $('#setBody'), anchor = $('#aboutAnchor');
-  setTimeout(() => { try { anchor.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_) {} }, 60);
+  setTimeout(() => { try { anchor.scrollIntoView({ behavior: reducedMotionActive() ? 'auto' : 'smooth', block: 'start' }); } catch (_) {} }, 60);
 }
 function toggleDock() { $('#dock').classList.toggle('collapsed'); }
 
 /* ───────────────────────── success modal ───────────────────────── */
-let mFx = null, mPieces = [], mRun = false;
+let mFx = null, mPieces = [], mRun = false, mFrameId = 0;
 function showSuccessModal(count, dir) {
   const modal = $('#modal');
   $('#modalSub').textContent = `${fmtNum(count)} files written to disk.`;
@@ -726,24 +995,36 @@ function showSuccessModal(count, dir) {
   cvs.width = innerWidth; cvs.height = innerHeight;
   mPieces = [];
   for (let i = 0; i < 90; i++) mPieces.push({ x: Math.random() * cvs.width, y: -40 - Math.random() * cvs.height * .5, w: 4 + Math.random() * 7, h: 6 + Math.random() * 10, vy: 1.6 + Math.random() * 2.4, vx: -1 + Math.random() * 2, rot: Math.random() * 6.3, vr: -.06 + Math.random() * .12, hue: [ '#f5f5f7', '#6ee7b7', '#a5b4fc', '#fcd34d' ][i % 4] });
-  if (!mRun) { mRun = true; requestAnimationFrame(mTick); }
+  requestModalFrame();
   setTimeout(() => $('#modalDone').focus(), 120);
 }
+function requestModalFrame() {
+  if (mFrameId || reducedMotionActive() || !$('#modal').classList.contains('show')) return;
+  mRun = true;
+  mFrameId = requestAnimationFrame(() => { mFrameId = 0; mTick(); });
+}
 function mTick() {
-  const modal = $('#modal');
-  if (!modal.classList.contains('show')) { mRun = false; return; }
-  const _cvs = $('#mfx'); if (!_cvs.getContext) { mRun = false; return; } if (!modal.classList.contains('show')) { mRun = false; return; }
-  const cvs = $('#mfx'), g = cvs.getContext('2d');
+  const modal = $('#modal'), cvs = $('#mfx');
+  if (reducedMotionActive() || !modal.classList.contains('show') || !cvs.getContext) {
+    mRun = false;
+    if (cvs.getContext) cvs.getContext('2d').clearRect(0, 0, cvs.width, cvs.height);
+    return;
+  }
+  const g = cvs.getContext('2d');
   g.clearRect(0, 0, cvs.width, cvs.height);
   mPieces.forEach(p => { p.y += p.vy; p.x += p.vx; p.rot += p.vr; if (p.y > cvs.height + 20) { p.y = -20; p.x = Math.random() * cvs.width; }
     g.save(); g.translate(p.x, p.y); g.rotate(p.rot); g.globalAlpha = .92; g.fillStyle = p.hue; g.fillRect(-p.w/2, -p.h/2, p.w, p.h); g.restore(); });
-  requestAnimationFrame(mTick);
+  requestModalFrame();
 }
-function hideSuccessModal() { $('#modal').classList.remove('show'); $('#modal').setAttribute('aria-hidden', 'true'); }
+function hideSuccessModal() {
+  $('#modal').classList.remove('show'); $('#modal').setAttribute('aria-hidden', 'true');
+  if (mFrameId) cancelAnimationFrame(mFrameId); mFrameId = 0; mRun = false;
+}
 
 /* ───────────────────────── ambient canvas FX ───────────────────────── */
 const fx = $('#fx'); const fctx = fx.getContext('2d');
 if (!fctx) { /* canvas unavailable — ambient FX disabled, app stays usable */ }
+let fxFrameId = 0, cursorFrameId = 0;
 let W = 0, H = 0;
 function fxResize() { W = fx.width = innerWidth; H = fx.height = innerHeight; }
 fxResize(); addEventListener('resize', fxResize);
@@ -752,9 +1033,13 @@ let spot = { x: -999, y: -999 };
 function spawnDrop() {
   drops.push({ x: Math.random() * W, y: -12, r: .8 + Math.random() * 2.1, vy: .5 + Math.random() * 1.6, wob: Math.random() * 6.3, op: .25 + Math.random() * .4 });
 }
+function requestFxFrame() {
+  if (!fctx || fxFrameId || reducedMotionActive()) return;
+  fxFrameId = requestAnimationFrame(() => { fxFrameId = 0; fxTick(); });
+}
 function fxTick() {
   if (!fctx) return;
-  if (S.settings.motion) { fctx.clearRect(0, 0, W, H); requestAnimationFrame(fxTick); return; }
+  if (reducedMotionActive()) { fctx.clearRect(0, 0, W, H); return; }
   fctx.clearRect(0, 0, W, H);
   const t = performance.now() / 1000;
   // drifting light bands
@@ -797,24 +1082,43 @@ function fxTick() {
     g.addColorStop(0, 'rgba(255,255,255,.055)'); g.addColorStop(1, 'rgba(255,255,255,0)');
     fctx.fillStyle = g; fctx.fillRect(0, 0, W, H);
   }
-  requestAnimationFrame(fxTick);
+  requestFxFrame();
 }
 
 /* ───────────────────────── custom cursor ───────────────────────── */
 const dot = $('#cdot'), ring = $('#cring');
 let rx = innerWidth / 2, ry = innerHeight / 2, mx = rx, my = ry;
+function placeRing() { ring.style.transform = `translate(${rx}px,${ry}px) translate(-50%,-50%)`; }
+function requestCursorFrame() {
+  if (cursorFrameId || reducedMotionActive()) return;
+  cursorFrameId = requestAnimationFrame(() => { cursorFrameId = 0; cursorTick(); });
+}
+function cursorTick() {
+  if (reducedMotionActive()) { rx = mx; ry = my; placeRing(); return; }
+  rx += (mx - rx) * .18; ry += (my - ry) * .18;
+  placeRing(); requestCursorFrame();
+}
 addEventListener('mousemove', e => {
   mx = e.clientX; my = e.clientY; spot.x = mx; spot.y = my;
   dot.style.transform = `translate(${mx}px,${my}px) translate(-50%,-50%)`;
   const over = e.target.closest('button, input, textarea, .tree-row, .pool-item, .tab, .set-row, a');
   ring.classList.toggle('grow', !!over);
+  if (reducedMotionActive()) { rx = mx; ry = my; placeRing(); }
 });
 addEventListener('mouseleave', () => { spot.x = -999; });
-(function cursorTick() {
-  rx += (mx - rx) * .18; ry += (my - ry) * .18;
-  ring.style.transform = `translate(${rx}px,${ry}px) translate(-50%,-50%)`;
-  requestAnimationFrame(cursorTick);
-})();
+function syncMotionLoops() {
+  if (reducedMotionActive()) {
+    if (fxFrameId) cancelAnimationFrame(fxFrameId); fxFrameId = 0;
+    if (cursorFrameId) cancelAnimationFrame(cursorFrameId); cursorFrameId = 0;
+    if (mFrameId) cancelAnimationFrame(mFrameId); mFrameId = 0; mRun = false;
+    if (fctx) fctx.clearRect(0, 0, W, H);
+    const cvs = $('#mfx'); if (cvs && cvs.getContext) cvs.getContext('2d').clearRect(0, 0, cvs.width, cvs.height);
+    rx = mx; ry = my; placeRing();
+    return;
+  }
+  requestFxFrame(); requestCursorFrame();
+  if ($('#modal').classList.contains('show')) requestModalFrame();
+}
 
 /* ───────────────────────── terminal ───────────────────────── */
 const termHistory = []; let histIdx = -1;
@@ -868,6 +1172,8 @@ function bindWorkspace() {
   const restore = $('#setRestore');
   if (restore) restore.addEventListener('click', () => {
     S.settings.showExplorer = true; S.settings.showInspector = true; S.settings.showDock = true;
+    delete S.settings.explorerWidth; delete S.settings.inspectorWidth;
+    $('#app').style.removeProperty('--explorer-width'); $('#app').style.removeProperty('--inspector-width');
     applyTheme('mono'); applyPanelVisibility();
     $('#dock').classList.remove('collapsed');
     toast('Workspace restored — panels visible, Mono Glass theme');
@@ -1001,6 +1307,7 @@ function openMenu(btn) {
 }
 const MENU_CMDS = {
   open: () => startScan(null),
+  openBinaryHex: () => openBinaryHex(),
   extractAll: () => extractAll(),
   savePatchAs: () => saveEditorCopy(),
   exit: () => rpc('win_close').catch(() => {}),
@@ -1051,7 +1358,12 @@ function toggleSettings() {
 function bindSettings() {
   const bind = (id, key, fn) => $(id).addEventListener('click', () => { S.settings[key] = !S.settings[key]; saveSettings(); if (fn) fn(S.settings[key]); });
   bind('#setRain', 'rain'); bind('#setBands', 'bands'); bind('#setComet', 'comet'); bind('#setSpot', 'spot');
-  bind('#setMotion', 'motion', () => { const fx = $('#fx'); if (S.settings.motion) { fx.getContext('2d').clearRect(0, 0, fx.width, fx.height); } });
+  bind('#setMotion', 'motion', () => { const fx = $('#fx'); if (reducedMotionActive()) { fx.getContext('2d').clearRect(0, 0, fx.width, fx.height); } });
+  applyMotionPreference();
+  if (motionMedia) {
+    if (motionMedia.addEventListener) motionMedia.addEventListener('change', applyMotionPreference);
+    else if (motionMedia.addListener) motionMedia.addListener(applyMotionPreference);
+  }
   $('#setClose').addEventListener('click', toggleSettings);
   $('#scrim').addEventListener('click', toggleSettings);
 }
@@ -1062,8 +1374,27 @@ function bindAll() {
   $('#binBrowse').addEventListener('click', () => startScan(null));
   $('#poolOpenBtn').addEventListener('click', () => startScan(null));
   $('#filter').addEventListener('input', buildTree);
+  $('#hexNext').addEventListener('click', () => findHex(1));
+  $('#hexPrev').addEventListener('click', () => findHex(-1));
+  $('#hexPageNext').addEventListener('click', () => navigateHexPage(1));
+  $('#hexPagePrev').addEventListener('click', () => navigateHexPage(-1));
+  $('#hexGoOffset').addEventListener('click', goToHexOffset);
+  $('#hexOffsetInput').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); goToHexOffset(); } });
+  $('#hexFindInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); findHex(e.shiftKey ? -1 : 1); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.target.blur(); }
+  });
+  $('#hexFindInput').addEventListener('input', e => {
+    const t = S.tabs.find(x => x.id === S.activeTab && x.kind === 'hex'); if (t) t.hexQuery = e.target.value;
+    hexFindStatus('Ready');
+  });
+  $('#hexSearchMode').addEventListener('change', e => {
+    const t = S.tabs.find(x => x.id === S.activeTab && x.kind === 'hex'); if (t) t.hexMode = e.target.value;
+    hexFindStatus('Ready');
+  });
   bindTypeFilter();
   $('#actOpen').addEventListener('click', openSelected);
+  $('#actHex').addEventListener('click', openSelectedHex);
   $('#actExtract').addEventListener('click', extractSelected);
   $('#actCopy').addEventListener('click', copySelectedPath);
   $('#inspCopy').addEventListener('click', copySelectedPath);
@@ -1101,6 +1432,7 @@ function bindAll() {
   $('#toolOpen').addEventListener('click', () => startScan(null));
   $('#toolRescan').addEventListener('click', () => rescan());
   $('#toolSearch').addEventListener('click', () => $('#filter').focus());
+  $('#toolHex').addEventListener('click', openBinaryHex);
   $('#toolExtract').addEventListener('click', () => extractAll());
   $('#toolSave').addEventListener('click', () => saveEditorCopy());
   $('#toolStrip').addEventListener('click', () => stripAot());
@@ -1113,7 +1445,7 @@ function bindAll() {
   $('#shortcuts').addEventListener('click', e => { if (e.target.id === 'shortcuts') toggleShortcuts(false); });
   $('#modalDone').addEventListener('click', hideSuccessModal);
   $('#scrim');
-  bindChrome(); bindSettings(); bindAbout(); bindMenus(); bindWorkspace();
+  bindChrome(); bindSettings(); bindAbout(); bindMenus(); bindWorkspace(); bindPaneResizers();
   $('.tb-drag').addEventListener('dblclick', () => rpc('win_toggle_max').catch(() => {}));
   // tree double-click to open (selects the row first, like a native tree)
   $('#tree').addEventListener('dblclick', e => {
@@ -1131,8 +1463,10 @@ function bindAll() {
     else if (mod && (e.key === 's' || e.key === 'S')) { e.preventDefault(); saveEditorCopy(); }
     else if (mod && (e.key === 'w' || e.key === 'W')) { e.preventDefault(); closeTab(S.activeTab); }
     else if (mod && e.key === '`') { e.preventDefault(); toggleDock(); }
+    else if (mod && e.shiftKey && (e.key === 'h' || e.key === 'H')) { e.preventDefault(); openBinaryHex(); }
     else if (mod && e.key === '/') { e.preventDefault(); $('#filter').focus(); }
-    else if (mod && (e.key === 'f' || e.key === 'F')) { e.preventDefault(); $('#filter').focus(); }
+    else if (mod && (e.key === 'f' || e.key === 'F')) { e.preventDefault(); if (S.tabs.some(t => t.id === S.activeTab && t.kind === 'hex')) $('#hexFindInput').focus(); else $('#filter').focus(); }
+    else if (e.key === 'F3') { e.preventDefault(); if (S.tabs.some(t => t.id === S.activeTab && t.kind === 'hex')) findHex(e.shiftKey ? -1 : 1); }
     else if (e.key === 'F5') { e.preventDefault(); rescan(); }
     else if (e.key === 'F7' && mod) { e.preventDefault(); rebuildAll(); }
     else if (e.key === 'F7') { e.preventDefault(); patchSelected(); }
@@ -1161,8 +1495,7 @@ function boot() {
   loadSettings(); saveSettings(); bindAll(); renderRecent(); applyTheme(S.settings.theme); applyPanelVisibility();
   S.tabs = [{ id: 'welcome', kind: 'welcome', title: 'Welcome' }];
   activateTab('welcome');
-  requestAnimationFrame(fxTick);
-  logLine('info', 'NexaResource IDE v3.2.0 ready. Open a Qt binary to begin.');
+  logLine('info', 'NexaResource IDE v3.3.0 ready. Open a Qt binary to begin.');
   let bridgeAttempt = 0;
   (function checkBridge() {
     const bridge = window.pywebview && window.pywebview.api;

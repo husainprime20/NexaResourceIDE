@@ -441,6 +441,39 @@ def main():
     assert large_result['kind'] == 'text'
     assert large_result['text'].encode('ascii') == long_qml
 
+    # Hex pages and find operate on the opened binary and on selected resources,
+    # with bounded reads, byte-accurate offsets, direction and wraparound.
+    hex_api = Api()
+    hex_api._path = os.path.abspath('hex-fixture.exe')
+    binary_bytes = b'\x00\xffAB\x00\xffCD\x00'
+    hex_api._data = binary_bytes
+    binary_source = {'kind': 'binary', 'binary_path': hex_api._path}
+    hex_page = hex_api.hex_read(binary_source, 2, 4)
+    assert hex_page['ok'] and hex_page['offset'] == 2 and hex_page['size'] == len(binary_bytes)
+    assert __import__('base64').b64decode(hex_page['data']) == b'AB\x00\xff'
+    assert hex_api.hex_read(binary_source, -1)['ok'] is False
+    assert hex_api.hex_read({'kind': 'binary', 'binary_path': 'different.exe'})['ok'] is False
+    assert hex_api.hex_search(binary_source, '0x00, 0xFF', 'hex', 1, 1)['offset'] == 4
+    assert hex_api.hex_search(binary_source, '0x00 FF', 'hex', 7, 1)['offset'] == 0
+    assert hex_api.hex_search(binary_source, 'AB', 'text', 0, 1)['offset'] == 2
+    assert hex_api.hex_search(binary_source, '00 FF', 'hex', len(binary_bytes), -1)['offset'] == 4
+    assert hex_api.hex_search(binary_source, '00 FF', 'hex', 3, -1)['offset'] == 0
+    assert hex_api.hex_search(binary_source, '00 FF', 'hex', 0, -1)['offset'] == 0
+    hex_api._data = b'ABCD\x00\xff'
+    assert hex_api.hex_search(binary_source, '00 FF', 'hex', 0, -1)['offset'] == 4
+    assert not hex_api.hex_search(binary_source, '0', 'hex')['ok']
+
+    resource_bytes = b'\x00\xffembedded resource\x00'
+    hex_api._data = struct.pack('>I', len(resource_bytes)) + resource_bytes
+    hex_api._pools = [{'files': [{'name': 'payload.bin', 'path': 'qml/payload.bin',
+                                  'entry_offset': 0, 'flags': qt_resources.FLAG_FILE,
+                                  'size': len(resource_bytes), 'node_index': 7}]}]
+    resource_source = {'kind': 'resource', 'binary_path': hex_api._path,
+                       'pool_index': 0, 'file_index': 0, 'node_index': 7,
+                       'path': 'qml/payload.bin'}
+    assert __import__('base64').b64decode(hex_api.hex_read(resource_source)['data']) == resource_bytes
+    assert hex_api.hex_search(resource_source, 'embedded', 'text')['offset'] == 2
+
     # The explorer advertises .mjs/.es6 as JavaScript; opening those resources
     # must reach the editor instead of silently falling back to a hex view.
     module_source = b'export const enabled = true;\n'

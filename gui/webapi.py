@@ -407,6 +407,7 @@ class Api:
                           'size': int(f.get('size', 0)),
                           'entry_offset': int(f.get('entry_offset', 0)),
                           'flags': int(f.get('flags', 0)),
+                          'node_index': int(f.get('node_index', -1)),
                           'compressed': bool(f.get('compressed'))})
         return {'files': files}
 
@@ -455,6 +456,123 @@ class Api:
         except (TypeError, ValueError):
             n = HEX_PREVIEW
         return {'text': _hexdump(raw, 0, n), 'note': f'first {min(n, len(raw))} of {len(raw):,} bytes'}
+
+    def _hex_payload_locked(self, source):
+        """Resolve the current executable or a selected Qt resource as bytes."""
+        if self._data is None:
+            raise RuntimeError('Open a binary first')
+        source = source if isinstance(source, dict) else {'kind': 'binary'}
+        kind = str(source.get('kind') or 'binary').lower()
+        expected_binary = str(source.get('binary_path') or '')
+        if expected_binary and self._path:
+            current = os.path.normcase(os.path.abspath(self._path))
+            expected = os.path.normcase(os.path.abspath(expected_binary))
+            if current != expected:
+                raise ValueError('The opened binary changed; reopen this Hex tab')
+        if kind == 'binary':
+            return self._data, os.path.basename(self._path or 'binary'), self._path or ''
+        if kind != 'resource':
+            raise ValueError('Hex source must be the opened binary or a selected resource')
+
+        pool_index = int(source.get('pool_index', -1))
+        file_index = int(source.get('file_index', -1))
+        pool = self._pools[pool_index] if 0 <= pool_index < len(self._pools) else None
+        if pool is None:
+            raise IndexError(f'Pool index out of range: {pool_index}')
+        expected_path = str(source.get('path') or '').replace('\\', '/').casefold()
+        expected_node = int(source.get('node_index', -1))
+        files = pool.get('files', [])
+        if expected_path or expected_node >= 0:
+            candidates = []
+            for index, item in enumerate(files):
+                item_path = str(item.get('path') or item.get('name') or '').replace('\\', '/').casefold()
+                if expected_path and item_path != expected_path:
+                    continue
+                if expected_node >= 0 and int(item.get('node_index', -1)) != expected_node:
+                    continue
+                candidates.append(index)
+            if len(candidates) == 1:
+                file_index = candidates[0]
+            elif not (0 <= file_index < len(files)):
+                raise IndexError('Selected resource is no longer available in the opened binary')
+        info, raw = self._read_raw(pool_index, file_index)
+        if raw is None:
+            raise ValueError('Selected resource could not be decoded for hex viewing')
+        actual_path = str(info.get('path') or info.get('name') or '').replace('\\', '/').casefold()
+        if expected_path and actual_path != expected_path:
+            raise ValueError('Selected resource is no longer available in the opened binary')
+        if expected_node >= 0 and int(info.get('node_index', -1)) != expected_node:
+            raise ValueError('Selected resource changed in the opened binary; reopen it')
+        return raw, str(info.get('path') or info.get('name') or 'resource'), self._path or ''
+
+    def hex_read(self, source, offset=0, length=4096):
+        """Read a bounded page from a binary image/resource for the hex viewer."""
+        with self._binary_write_lock:
+            try:
+                raw, name, path = self._hex_payload_locked(source)
+                offset = int(offset)
+                length = max(1, min(int(length), 16384))
+                if offset < 0 or offset > len(raw):
+                    raise ValueError(f'Offset must be between 0 and {len(raw):,}')
+                page = raw[offset:offset + length]
+                return {'ok': True, 'name': name, 'path': path, 'offset': offset,
+                        'size': len(raw), 'bytesRead': len(page),
+                        'data': base64.b64encode(page).decode('ascii')}
+            except (TypeError, ValueError, IndexError, RuntimeError) as exc:
+                return {'ok': False, 'error': str(exc)}
+
+    def hex_search(self, source, query, mode='hex', start_offset=0, direction=1):
+        """Find the next/previous literal byte sequence, wrapping once if needed."""
+        with self._binary_write_lock:
+            try:
+                raw, name, _path = self._hex_payload_locked(source)
+                query = str(query or '')
+                if not query.strip():
+                    raise ValueError('Enter bytes or text to find')
+                if len(query) > 4096:
+                    raise ValueError('Search query is too long (maximum 4,096 characters)')
+                search_mode = str(mode or 'hex').lower()
+                if search_mode == 'text':
+                    needle = query.encode('utf-8')
+                elif search_mode == 'hex':
+                    import re
+                    compact = re.sub(r'(?i)0x', '', query)
+                    compact = re.sub(r'[\s,;:_-]+', '', compact)
+                    if not compact or re.search(r'[^0-9a-fA-F]', compact):
+                        raise ValueError('Use hexadecimal bytes such as DE AD BE EF')
+                    if len(compact) % 2:
+                        raise ValueError('Hex search needs complete byte pairs')
+                    needle = bytes.fromhex(compact)
+                else:
+                    raise ValueError('Search mode must be hex or text')
+                if not needle:
+                    raise ValueError('Search query is empty')
+                if len(needle) > 2048:
+                    raise ValueError('Search pattern exceeds 2,048 bytes')
+                start = int(start_offset)
+                if start < 0 or start > len(raw):
+                    raise ValueError(f'Search offset must be between 0 and {len(raw):,}')
+                forward = int(direction) >= 0
+                wrapped = False
+                if forward:
+                    found = raw.find(needle, start)
+                    if found < 0 and start > 0:
+                        # End is extended by pattern length so a match that
+                        # straddles the wrap point is not accidentally missed.
+                        end = min(len(raw), start + len(needle) - 1)
+                        found = raw.find(needle, 0, end)
+                        wrapped = found >= 0
+                else:
+                    end = min(len(raw), start + len(needle))
+                    found = raw.rfind(needle, 0, end)
+                    if found < 0 and start < len(raw):
+                        found = raw.rfind(needle, min(len(raw), start + 1))
+                        wrapped = found >= 0
+                return {'ok': True, 'found': found >= 0, 'offset': found if found >= 0 else None,
+                        'wrapped': wrapped, 'length': len(needle), 'name': name, 'size': len(raw),
+                        'message': f'Found at 0x{found:X}' if found >= 0 else 'No match'}
+            except (TypeError, ValueError, IndexError, RuntimeError) as exc:
+                return {'ok': False, 'error': str(exc)}
 
     # ── extraction / export ────────────────────────────────────────
     def extract_selected(self, pool_index, file_index):
