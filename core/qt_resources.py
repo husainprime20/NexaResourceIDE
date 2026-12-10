@@ -9,6 +9,7 @@ import struct
 import zlib
 import pefile
 import io
+import mmap
 import os
 
 try:
@@ -96,18 +97,47 @@ def in_range(data, offset, length):
 
 
 def decompress_data(data, compression_type):
-    """Decompress resource data based on compression type"""
+    """Decompress a raw codec stream used by the standalone qres parser."""
     if compression_type == COMP_NONE:
         return data
     elif compression_type == COMP_ZLIB:
         return zlib.decompress(data)
     elif compression_type == COMP_ZSTD:
         if not HAS_ZSTD:
-            raise ImportError("zstandard required for zstd decompression")
+            raise ImportError("zstandard required for qres zstd decompression")
         dctx = zstd.ZstdDecompressor()
         return dctx.decompress(data)
     else:
         raise ValueError(f"Unknown compression type: {compression_type}")
+
+
+def qcompress_payload(data, level=9):
+    """Return Qt's qCompress wire format: BE32 raw size + a zlib-wrapped stream.
+
+    A Qt resource record stores this payload behind its own BE32 payload-size
+    field. qUncompress() receives the complete payload, including this size
+    prefix; writing only the zlib stream can look valid to a custom reader but
+    is rejected by Qt's resource loader.
+    """
+    raw = bytes(data)
+    if len(raw) > 0xffffffff:
+        raise ValueError("Qt qCompress payload exceeds the 32-bit size field")
+    return struct.pack(">I", len(raw)) + zlib.compress(raw, int(level))
+
+
+def quncompress_payload(payload, limit=None):
+    """Strict Python equivalent of Qt's qUncompress(QByteArray) for qCompress data."""
+    payload = bytes(payload)
+    if len(payload) < 6:
+        return None
+    expected = struct.unpack_from(">I", payload, 0)[0]
+    if limit is not None and (limit <= 0 or expected > limit):
+        return None
+    try:
+        result = zlib.decompress(payload[4:])
+    except zlib.error:
+        return None
+    return result if len(result) == expected else None
 
 
 def read_name(data, offset):
@@ -369,42 +399,52 @@ def read_file(data, file_info, limit=None):
     if not in_range(data, entry_offset, 4):
         return None
 
-    # First 4 bytes: compressed size (or uncompressed size for uncompressed files)
-    compressed_size = read_be32(data, entry_offset)
+    # The first word is the byte size of the complete Qt payload. For a
+    # compressed resource that payload is qCompress() output: [BE32 raw size]
+    # [zlib stream]. This is the format Qt's qUncompress() consumes.
+    stored_size = read_be32(data, entry_offset)
 
     if flags == FLAG_FILE:
-        # Uncompressed: compressed_size is actual size
-        if not in_range(data, entry_offset + 4, compressed_size):
+        if not in_range(data, entry_offset + 4, stored_size):
             return None
-        if limit is not None and compressed_size > limit:
+        if limit is not None and stored_size > limit:
             return None
-        return data[entry_offset + 4:entry_offset + 4 + compressed_size]
+        return data[entry_offset + 4:entry_offset + 4 + stored_size]
 
-    # Compressed file (FLAG_FILE_COMP)
-    # Format: [compressed_size: 4 bytes] [uncompressed_size: 4 bytes] [compressed data]
-    if compressed_size < 8 or not in_range(data, entry_offset + 8, compressed_size):
+    if flags != FLAG_FILE_COMP or stored_size < 6 \
+            or not in_range(data, entry_offset + 4, stored_size):
         return None
 
-    uncompressed_size = read_be32(data, entry_offset + 4)
-    compressed_data = data[entry_offset + 8:entry_offset + 8 + compressed_size]
-
+    payload = data[entry_offset + 4:entry_offset + 4 + stored_size]
+    uncompressed_size = read_be32(payload, 0)
     if limit is not None and uncompressed_size > limit:
         return None
 
-    # Try zstd first if available
+    # Standard Qt resource format. Keep the strict size check: a truncated or
+    # custom-codec stream must never be reported as a successful patch.
+    decompressed = quncompress_payload(payload, limit)
+    if decompressed is not None:
+        return decompressed
+
+    # Compatibility-only reader for files written by older NexaResource IDE
+    # builds. Those builds stored a raw zlib/zstd stream after the same length
+    # word and counted its bytes without the four-byte qCompress size prefix.
+    # Qt itself cannot load that legacy layout; new writes never use it.
+    legacy_start = entry_offset + 8
+    if not in_range(data, legacy_start, stored_size):
+        return None
+    legacy = data[legacy_start:legacy_start + stored_size]
     if HAS_ZSTD:
         try:
-            dctx = zstd.ZstdDecompressor()
-            decompressed = dctx.decompress(compressed_data)
-            return decompressed if len(decompressed) == uncompressed_size else None
+            result = zstd.ZstdDecompressor().decompress(legacy)
+            if len(result) == uncompressed_size:
+                return result
         except Exception:
             pass
-
-    # Try zlib as fallback
     try:
-        decompressed = zlib.decompress(compressed_data)
-        return decompressed if len(decompressed) == uncompressed_size else None
-    except Exception:
+        result = zlib.decompress(legacy)
+        return result if len(result) == uncompressed_size else None
+    except zlib.error:
         return None
 
 
@@ -417,10 +457,11 @@ def find_section_for_raw(sections, raw_offset):
 
 
 def rva_to_raw(sections, rva):
-    """Convert RVA to raw file offset"""
+    """Convert an RVA only when its bytes are backed by raw PE section data."""
     for sec in sections:
-        if sec['va'] <= rva < sec['va'] + sec['virt_size']:
-            return sec['raw_ptr'] + (rva - sec['va'])
+        relative = rva - sec['va']
+        if 0 <= relative < sec['raw_size']:
+            return sec['raw_ptr'] + relative
     return -1
 
 
@@ -440,125 +481,234 @@ def get_pe_sections(pe):
 
 
 def find_registered_pools(file_path):
+    """Find Qt resource pools from QRC headers and real Qt registration calls.
+
+    Mirrors the supplied QtResourceRegistration.cpp: Qt 5/6 PE32 x86 and
+    PE32+ x64 are supported, and argument locations are validated before a
+    pool is exposed to the editor.
     """
-    Find all registered resource pools by analyzing qRegisterResourceData calls.
-    Mirrors QtResourceRegistration.cpp logic.
-    """
-    pe = pefile.PE(file_path)
-    with open(file_path, "rb") as f:
-        data = f.read()
+    pe = pefile.PE(file_path, fast_load=True)
+    try:
+        with open(file_path, "rb") as fh:
+            data = fh.read()
 
-    sections = get_pe_sections(pe)
+        sections = get_pe_sections(pe)
+        if not sections:
+            return []
+        image_base = int(pe.OPTIONAL_HEADER.ImageBase)
+        plus = pe.OPTIONAL_HEADER.Magic == 0x20B and pe.FILE_HEADER.Machine == 0x8664
+        x86 = pe.OPTIONAL_HEADER.Magic == 0x10B and pe.FILE_HEADER.Machine == 0x14C
+        if not plus and not x86:
+            # A QRC data header can still be parsed without code analysis.
+            pass
 
-    def rva_to_raw_local(rva):
-        return rva_to_raw(sections, rva)
+        def raw_from_rva(rva, length=1):
+            if rva < 0 or rva > 0xffffffff:
+                return -1
+            for section in sections:
+                relative = rva - section['va']
+                if (relative >= 0 and relative + length <= section['raw_size']
+                        and in_range(data, section['raw_ptr'] + relative, length)):
+                    return section['raw_ptr'] + relative
+            return -1
 
-    # Find IAT slot for qRegisterResourceData
-    target_iat_rva = None
-    if hasattr(pe, 'DIRECTORY_ENTRY_IMPORT'):
-        for entry in pe.DIRECTORY_ENTRY_IMPORT:
-            dll_name = entry.dll.decode('latin-1', errors='ignore').lower()
-            if 'qt6core' in dll_name or 'qt5core' in dll_name:
-                for imp in entry.imports:
-                    if imp.name and b'qRegisterResourceData' in imp.name:
-                        target_iat_rva = imp.address - pe.OPTIONAL_HEADER.ImageBase
+        def rva_from_raw(offset):
+            for section in sections:
+                relative = offset - section['raw_ptr']
+                if 0 <= relative < section['raw_size']:
+                    return section['va'] + relative
+            return -1
 
-    if not target_iat_rva:
-        return []
+        pools = []
+        seen = {}
 
-    # Find thunk jumps (FF 25 disp32) pointing to IAT
-    thunks = []
-    for sec in sections:
-        if sec['chars'] & 0x20000000:  # Executable
-            sec_data = data[sec['raw_ptr']:sec['raw_ptr'] + sec['raw_size']]
-            for i in range(len(sec_data) - 6):
-                if sec_data[i] == 0xFF and sec_data[i+1] == 0x25:
-                    disp = struct.unpack("<i", sec_data[i+2:i+6])[0]
-                    rva = sec['va'] + i
-                    if rva + 6 + disp == target_iat_rva:
-                        thunks.append(rva)
+        def add_pool(tree_rva, names_rva, data_rva, version, registered):
+            stride = STRIDE_V1 if version == 1 else STRIDE_V2_V3
+            tree_raw = raw_from_rva(tree_rva, stride)
+            names_raw = raw_from_rva(names_rva, 6)
+            data_raw = raw_from_rva(data_rva, 4)
+            if (version not in (1, 2, 3) or tree_raw < 0 or names_raw < 0
+                    or data_raw < 0 or read_be16(data, tree_raw + 4) != FLAG_DIR):
+                return
+            key = (tree_raw, names_raw, data_rva, version)
+            if key in seen:
+                pools[seen[key]]['registered'] |= bool(registered)
+                return
+            seen[key] = len(pools)
+            pools.append({
+                'version': int(version), 'tree_raw': tree_raw,
+                'names_raw': names_raw, 'data_rva': int(data_rva),
+                'data_raw': data_raw, 'registered': bool(registered),
+            })
 
-    # Find E8 calls to thunks
-    calls = []
-    for sec in sections:
-        if sec['chars'] & 0x20000000:
-            sec_data = data[sec['raw_ptr']:sec['raw_ptr'] + sec['raw_size']]
-            for i in range(len(sec_data) - 5):
-                if sec_data[i] == 0xE8:
-                    disp = struct.unpack("<i", sec_data[i+1:i+5])[0]
-                    call_rva = sec['va'] + i
-                    if call_rva + 5 + disp in thunks:
-                        calls.append(call_rva)
+        # Binary rcc headers carry explicit relative offsets and are useful
+        # even when qRegisterResourceData is statically linked or x86-specific.
+        at = data.find(QRES_MAGIC)
+        while at >= 0:
+            if in_range(data, at, 20):
+                version = read_be32(data, at + 4)
+                base = rva_from_raw(at)
+                if version in (1, 2, 3) and base >= 0:
+                    add_pool(base + read_be32(data, at + 8),
+                             base + read_be32(data, at + 16),
+                             base + read_be32(data, at + 12), version, False)
+            at = data.find(QRES_MAGIC, at + len(QRES_MAGIC))
 
-    # Parse arguments from each call site
-    pools = []
-    seen = set()
+        # Resolve qRegisterResourceData from the raw PE import directory. This
+        # mirrors the native customizer and handles PE32 builds whose thunk
+        # entries are stored as VAs as well as standard RVA-based imports.
+        register_iat = set()
+        nt_off = pe.NT_HEADERS.get_file_offset()
+        opt_off = nt_off + 24
+        dir_start = 112 if plus else 96
+        count_off = 108 if plus else 92
+        if (pe.FILE_HEADER.SizeOfOptionalHeader >= dir_start + 16
+                and in_range(data, opt_off + count_off, 4)):
+            directory_count = min(read_le32(data, opt_off + count_off), 16)
+            if directory_count > 1:
+                import_rva = read_le32(data, opt_off + dir_start + 8)
+                import_size = read_le32(data, opt_off + dir_start + 12)
+                import_raw = raw_from_rva(import_rva, 20) if import_rva else -1
+                thunk_size = 8 if plus else 4
+                if import_raw >= 0:
+                    for desc_index in range(min(import_size // 20, 4096)):
+                        desc = import_raw + desc_index * 20
+                        if not in_range(data, desc, 20):
+                            break
+                        lookup_rva = read_le32(data, desc)
+                        iat_rva = read_le32(data, desc + 16)
+                        if not lookup_rva and not iat_rva and not read_le32(data, desc + 12):
+                            break
+                        if not lookup_rva:
+                            lookup_rva = iat_rva
+                        if not lookup_rva or not iat_rva:
+                            continue
+                        for index in range(65536):
+                            thunk_raw = raw_from_rva(lookup_rva + index * thunk_size, thunk_size)
+                            if thunk_raw < 0:
+                                break
+                            value = (read_le64(data, thunk_raw) if plus
+                                     else read_le32(data, thunk_raw))
+                            if value == 0:
+                                break
+                            ordinal_bit = (1 << 63) if plus else 0x80000000
+                            if value & ordinal_bit:
+                                continue
+                            if x86 and value >= image_base:
+                                name_rva = value - image_base
+                            else:
+                                name_rva = value
+                            name_raw = raw_from_rva(name_rva + 2, 1)
+                            if name_raw < 0 and x86 and value < image_base:
+                                # A normal PE32 import table stores an RVA;
+                                # some BlueStacks/custom builds store a VA.
+                                name_raw = raw_from_rva(value + 2, 1)
+                            if name_raw < 0:
+                                continue
+                            name_end = data.find(b'\0', name_raw, min(len(data), name_raw + 513))
+                            if name_end < 0:
+                                continue
+                            symbol = data[name_raw:name_end]
+                            if b'qRegisterResourceData' in symbol:
+                                register_iat.add(iat_rva + index * thunk_size)
 
-    for call_rva in calls:
-        call_raw = rva_to_raw_local(call_rva)
-        if call_raw < 0:
-            continue
-
-        start_raw = max(0, call_raw - 60)
-        chunk = data[start_raw:call_raw]
-        base_rva = call_rva - (call_raw - start_raw)
-
-        version = None
-        tree_rva = None
-        names_rva = None
-        data_rva = None
-
-        p = 0
-        while p < len(chunk):
-            curr_rva = base_rva + p
-
-            # mov ecx, imm32 (version)
-            if chunk[p] == 0xB9 and p + 5 <= len(chunk):
-                version = struct.unpack("<I", chunk[p+1:p+5])[0]
-                p += 5
-                continue
-
-            # LEA instructions for arguments
-            if p + 7 <= len(chunk):
-                prefix = chunk[p:p+3]
-                disp = struct.unpack("<i", chunk[p+3:p+7])[0]
-                dest_rva = curr_rva + 7 + disp
-
-                if prefix == b'\x48\x8D\x15':  # lea rdx, [rip+disp] -> tree
-                    tree_rva = dest_rva
-                    p += 7
+        # Fall back to pefile's decoded import table when available.
+        for descriptor in getattr(pe, 'DIRECTORY_ENTRY_IMPORT', []):
+            for imported in descriptor.imports:
+                name = imported.name or b''
+                if b'qRegisterResourceData' not in name:
                     continue
-                elif prefix == b'\x4C\x8D\x05':  # lea r8, [rip+disp] -> names
-                    names_rva = dest_rva
-                    p += 7
+                address = int(imported.address)
+                iat_rva = address - image_base if address >= image_base else address
+                if 0 <= iat_rva <= 0xffffffff:
+                    register_iat.add(iat_rva)
+
+        if register_iat and (plus or x86):
+            for section in sections:
+                if not (section['chars'] & 0x20000000):
                     continue
-                elif prefix == b'\x4C\x8D\x0D':  # lea r9, [rip+disp] -> data
-                    data_rva = dest_rva
-                    p += 7
-                    continue
-            p += 1
+                begin = section['raw_ptr']
+                end = min(len(data), begin + section['raw_size'])
+                for call in range(begin + (26 if plus else 6), max(begin, end - 5)):
+                    call_rva = section['va'] + call - begin
+                    iat_rva = -1
+                    op = data[call:call + 2]
+                    if op == b'\xff\x15':
+                        iat_rva = (call_rva + 6 + struct.unpack_from('<i', data, call + 2)[0]
+                                   if plus else struct.unpack_from('<I', data, call + 2)[0] - image_base)
+                    elif plus and op == b'\xff\x25':
+                        iat_rva = call_rva + 6 + struct.unpack_from('<i', data, call + 2)[0]
+                    elif plus and data[call] in (0xE8, 0xE9):
+                        thunk_rva = call_rva + 5 + struct.unpack_from('<i', data, call + 1)[0]
+                        thunk = raw_from_rva(thunk_rva, 6)
+                        if thunk >= 0 and data[thunk:thunk + 2] == b'\xff\x25':
+                            iat_rva = thunk_rva + 6 + struct.unpack_from('<i', data, thunk + 2)[0]
+                    if iat_rva not in register_iat:
+                        continue
 
-        if version and tree_rva and names_rva and data_rva:
-            tree_raw = rva_to_raw_local(tree_rva)
-            names_raw = rva_to_raw_local(names_rva)
-            data_raw = rva_to_raw_local(data_rva)
+                    if x86:
+                        # MSVC pushes args right-to-left. Walking backward
+                        # from the call yields version, tree, names, data.
+                        earliest = max(call - 20, begin)
+                        cursor = call
+                        args = []
+                        while len(args) < 4:
+                            if cursor - 5 >= earliest and data[cursor - 5] == 0x68:
+                                args.append(struct.unpack_from('<I', data, cursor - 4)[0])
+                                cursor -= 5
+                            elif cursor - 2 >= earliest and data[cursor - 2] == 0x6A:
+                                value = data[cursor - 1]
+                                args.append(value - 256 if value >= 128 else value)
+                                cursor -= 2
+                            else:
+                                break
+                        if len(args) != 4:
+                            continue
+                        version = int(args[0])
+                        if version not in (1, 2, 3):
+                            continue
+                        values = []
+                        for address in args[1:]:
+                            if address < image_base:
+                                values = []
+                                break
+                            values.append(address - image_base)
+                        if len(values) == 3:
+                            add_pool(values[0], values[1], values[2], version, True)
+                        continue
 
-            if tree_raw >= 0 and names_raw >= 0 and data_raw >= 0:
-                key = (tree_raw, names_raw, data_raw)
-                if key not in seen:
-                    seen.add(key)
-                    pools.append({
-                        'version': version,
-                        'tree_raw': tree_raw,
-                        'names_raw': names_raw,
-                        'data_rva': data_rva,
-                        'data_raw': data_raw,
-                        'call_rva': call_rva,
-                        'registered': True
-                    })
+                    # Four contiguous x64 argument setup instructions before the
+                    # import call: ECX=version, RDX=tree, R8=names, R9=data.
+                    cursor = call - 26
+                    version = 0
+                    tree_rva = names_rva = data_rva = -1
+                    count = 0
+                    while cursor < call:
+                        if cursor + 5 <= call and data[cursor] == 0xB9 and not version:
+                            version = struct.unpack_from('<I', data, cursor + 1)[0]
+                            cursor += 5
+                        elif cursor + 7 <= call and data[cursor + 1] == 0x8D:
+                            pointer = (section['va'] + cursor + 7 - begin
+                                       + struct.unpack_from('<i', data, cursor + 3)[0])
+                            instruction = data[cursor:cursor + 3]
+                            if instruction == b'\x48\x8d\x15' and tree_rva < 0:
+                                tree_rva = pointer
+                            elif instruction == b'\x4c\x8d\x05' and names_rva < 0:
+                                names_rva = pointer
+                            elif instruction == b'\x4c\x8d\x0d' and data_rva < 0:
+                                data_rva = pointer
+                            else:
+                                break
+                            cursor += 7
+                        else:
+                            break
+                        count += 1
+                    if cursor == call and count == 4 and version in (1, 2, 3):
+                        add_pool(tree_rva, names_rva, data_rva, version, True)
 
-    return pools
-
+        return pools
+    finally:
+        pe.close()
 
 def extract_pool_resources(file_path, pool_info, output_dir):
     """
@@ -730,6 +880,308 @@ def invalidate_qv4_units(data, source_names=None, identifiers=None):
             changed += 1
 
     return changed
+
+
+def qml_runtime_identifiers(source_names):
+    """Distinctive IDs used by BlueStacks Qt 5 units with an empty source index."""
+    identifiers = []
+    by_leaf = {str(name).replace('\\', '/').rsplit('/', 1)[-1].lower()
+               for name in (source_names or [])}
+    table = {
+        'uisettingswindow.qml': ('iSettingsWindowShadowContainer', 'fChangeSelectedSetting'),
+        'plrsidebar.qml': ('fGetMacroBtnEnabled', 'fHandleInstallApkBtnClicked'),
+        'plrtopbar.qml': ('fOpenHamburgerPopup', 'fReloadTopbarElements'),
+        'plrnotificationbarwindow.qml': ('iNotificationBarLayout', 'iNotificationAnimation'),
+        'uibutton.qml': ('defaultComp', 'gradientBorderComp'),
+        'plraboutsetting.qml': ('aboutSettings', 'Important links',
+                                'About and other info', 'iSupportEmailText'),
+    }
+    for leaf in by_leaf:
+        if leaf in table:
+            identifiers.extend(table[leaf])
+        else:
+            stem = leaf.rsplit('.', 1)[0]
+            if len(stem) >= 6:
+                identifiers.append(stem)
+    return list(dict.fromkeys(identifiers))
+
+
+def _pool_context(data, file_info):
+    """Resolve the validated tree/sections for one scanned resource record."""
+    required = ('tree_offset', 'name_base', 'pool_data_rva')
+    if not all(key in file_info and file_info[key] is not None for key in required):
+        return None, [], []
+    try:
+        pe = pefile.PE(data=bytes(data), fast_load=True)
+        sections = get_pe_sections(pe)
+        pe.close()
+    except Exception:
+        return None, [], []
+    link = {
+        'found': True, 'explicit_bases': True,
+        'tree_offset': int(file_info['tree_offset']),
+        'name_base': int(file_info['name_base']),
+        'data_base_rva': int(file_info['pool_data_rva']),
+        'node_size': int(file_info.get('node_size', STRIDE_V2_V3)),
+        'version': int(file_info.get('version', 3)),
+    }
+    files = files_in_pool(data, sections, link)
+    return link, sections, files
+
+
+def pool_alias_node_offsets(data, file_info):
+    """Return all tree nodes that address the selected resource record."""
+    link, sections, files = _pool_context(data, file_info)
+    target_entry = int(file_info.get('entry_offset', -1))
+    offsets = {int(f['node_offset']) for f in files
+               if int(f.get('entry_offset', -2)) == target_entry
+               and f.get('node_offset') is not None}
+    if link:
+        try:
+            nodes = read_tree(data, link['tree_offset'], link['node_size'], True,
+                              link['version'])
+        except Exception:
+            nodes = []
+        for node in nodes:
+            if node['flags'] == FLAG_DIR:
+                continue
+            rva = link['data_base_rva'] + node['value']
+            raw = rva_to_raw(sections, rva)
+            if raw == target_entry:
+                offsets.add(int(node['offset']))
+    if not offsets and file_info.get('node_offset') is not None:
+        offsets.add(int(file_info['node_offset']))
+    return sorted(offsets)
+
+
+def prepare_resource_runtime(data, file_info):
+    """Make a patched QML/JS source win in the actual Qt runtime.
+
+    Qt can prefer its embedded ``.qmlc``/``.jsc`` unit, an on-disk QML cache,
+    or an older resource timestamp over the edited source. The reference
+    customizer handles all three. Mirror that here before committing any PE:
+    refresh every alias node timestamp, invalidate a sibling compiled resource,
+    and disable any matching raw QV4 units. A failure aborts the write.
+
+    Returns a report with ``ok``, ``error``, source identities, and changed
+    embedded cache paths. Non-QML/JS resources are a successful no-op.
+    """
+    if not isinstance(data, bytearray):
+        return {'ok': False, 'error': 'runtime cache update requires a writable image'}
+    source_path = (file_info.get('path') or file_info.get('name') or '').replace('\\', '/')
+    leaf = source_path.rsplit('/', 1)[-1]
+    if not leaf.lower().endswith(('.qml', '.js', '.mjs')):
+        return {'ok': True, 'source_names': [], 'identifiers': [],
+                'changed_resources': [], 'timestamps': 0, 'embedded_units': 0, 'raw_units': 0}
+
+    link, sections, pool_files = _pool_context(data, file_info)
+    target_entry = int(file_info.get('entry_offset', -1))
+    source_files = [f for f in pool_files if int(f.get('entry_offset', -2)) == target_entry]
+    if not source_files:
+        source_files = [f for f in pool_files
+                        if (f.get('path') or '').replace('\\', '/').lower() == source_path.lower()]
+    if not source_files and file_info.get('node_offset') is not None:
+        source_files = [{'name': leaf, 'path': source_path,
+                         'entry_offset': target_entry,
+                         'node_offset': int(file_info['node_offset'])}]
+
+    source_names = list(dict.fromkeys(
+        (f.get('name') or (f.get('path') or '').rsplit('/', 1)[-1])
+        for f in source_files if f.get('name') or f.get('path')
+    )) or [leaf]
+    source_paths = list(dict.fromkeys((f.get('path') or f.get('name') or source_path)
+                                      for f in source_files)) or [source_path]
+    identifiers = qml_runtime_identifiers(source_names)
+    changed_resources = []
+    timestamp_count = 0
+    embedded_count = 0
+    raw_count = 0
+
+    # A qres v2/v3 tree's BE64 mtime participates in Qt's source/cache
+    # identity. Bump every alias node that points at this exact resource.
+    if link and link['node_size'] == STRIDE_V2_V3:
+        node_offsets = pool_alias_node_offsets(data, file_info)
+        for node_off in node_offsets:
+            if not in_range(data, node_off + 14, 8):
+                return {'ok': False, 'error': 'QML resource timestamp field is outside the image'}
+            old_time = read_be64(data, node_off + 14)
+            if old_time == 0xffffffffffffffff:
+                return {'ok': False, 'error': 'QML resource timestamp cannot be advanced safely'}
+            write_be64(data, node_off + 14, old_time + 1)
+            timestamp_count += 1
+
+    # Find only compiled siblings corresponding to the target source, not every
+    # resource whose leaf happens to end in "c".
+    expected_cache_paths = {path.lower() + 'c' for path in source_paths}
+    cache_files = [f for f in pool_files
+                   if (f.get('path') or f.get('name') or '').replace('\\', '/').lower()
+                   in expected_cache_paths]
+    if not cache_files and pool_files:
+        expected_leaves = {name.lower() + 'c' for name in source_names}
+        leaf_matches = [f for f in pool_files
+                        if (f.get('name') or '').lower() in expected_leaves]
+        if len(leaf_matches) == 1:
+            cache_files = leaf_matches
+
+    for cache in cache_files:
+        flags = int(cache.get('flags', FLAG_FILE))
+        if flags not in (FLAG_FILE, FLAG_FILE_COMP):
+            return {'ok': False, 'error': f"Unsupported compression flags on embedded cache {cache.get('path') or cache.get('name')}"}
+        unit = read_file(data, cache)
+        if unit is None:
+            return {'ok': False, 'error': f"Cannot decode embedded QML cache {cache.get('path') or cache.get('name')} as a Qt resource"}
+        if len(unit) < 28 or not unit.startswith(QV4_MAGIC):
+            continue
+        unit_size = read_le32(unit, 24)
+        if unit_size < 28 or unit_size > len(unit):
+            continue
+        if read_le32(unit, 8) == 0:
+            continue
+        changed_unit = bytearray(unit)
+        write_le32(changed_unit, 8, 0)
+        if flags == FLAG_FILE_COMP:
+            replacement = qcompress_payload(changed_unit, 9)
+        else:
+            replacement = bytes(changed_unit)
+        entry = int(cache.get('entry_offset', -1))
+        if not in_range(data, entry, 4):
+            return {'ok': False, 'error': 'Embedded QML cache record is outside the image'}
+        old_stored = read_be32(data, entry)
+        if not in_range(data, entry + 4, old_stored):
+            return {'ok': False, 'error': 'Embedded QML cache payload is truncated'}
+        if len(replacement) > old_stored:
+            return {'ok': False, 'error': f"Invalidated cache {cache.get('path') or cache.get('name')} needs {len(replacement):,} bytes but its mapped record holds {old_stored:,}; no file was written"}
+        write_be32(data, entry, len(replacement))
+        data[entry + 4:entry + 4 + len(replacement)] = replacement
+        tail = old_stored - len(replacement)
+        if tail:
+            data[entry + 4 + len(replacement):entry + 4 + old_stored] = b'\0' * tail
+        changed_resources.append(cache.get('path') or cache.get('name') or '')
+        embedded_count += 1
+
+    # QV4 units sometimes appear as raw image data instead of an rcc sibling.
+    # Invalidate only units identified by source file or distinctive unit IDs.
+    before_versions = []
+    raw_matches = find_qv4_units(data, source_names, identifiers)
+    for pos in raw_matches:
+        if in_range(data, pos + 8, 4) and read_le32(data, pos + 8) != 0:
+            before_versions.append(pos)
+            write_le32(data, pos + 8, 0)
+            raw_count += 1
+    for pos in find_qv4_units(data, source_names, identifiers):
+        if read_le32(data, pos + 8) != 0:
+            return {'ok': False, 'error': 'A matching embedded QV4 unit remains active; source patch was not committed'}
+
+    return {'ok': True, 'source_names': source_names, 'identifiers': identifiers,
+            'changed_resources': list(dict.fromkeys(changed_resources)),
+            'timestamps': timestamp_count, 'embedded_units': embedded_count,
+            'raw_units': raw_count}
+
+
+def _qmlcache_roots(exe_path):
+    """Find bounded, player-owned qmlcache directories without following links."""
+    exe_dir = os.path.abspath(os.path.dirname(exe_path))
+    roots = [
+        os.path.join(exe_dir, 'cache', 'qmlcache'),
+        os.path.join(exe_dir, 'qmlcache'),
+        os.path.join(exe_dir, 'cache', 'qml'),
+        os.path.normpath(os.path.join(exe_dir, '..', 'cache', 'qmlcache')),
+    ]
+    try:
+        is_temp_fixture = os.path.commonpath([exe_dir, os.path.abspath(__import__('tempfile').gettempdir())]).lower() == os.path.abspath(__import__('tempfile').gettempdir()).lower()
+    except (ValueError, OSError):
+        is_temp_fixture = False
+    if is_temp_fixture:
+        return list(dict.fromkeys(roots))
+
+    bases = [os.environ.get(name, '') for name in
+             ('LOCALAPPDATA', 'APPDATA', 'ProgramData', 'XDG_CACHE_HOME', 'XDG_DATA_HOME')]
+    owners = ('bluestacks', 'msi', 'hd-player', 'hdplayer', 'now.gg')
+    visited = 0
+    for base in filter(None, bases):
+        if not os.path.isdir(base):
+            continue
+        try:
+            children = os.listdir(base)
+        except OSError:
+            continue
+        for child in children:
+            folder = os.path.join(base, child)
+            lower = child.lower()
+            if not os.path.isdir(folder) or not any(token in lower for token in owners):
+                continue
+            for current, dirs, _files in os.walk(folder, topdown=True, followlinks=False):
+                depth = os.path.relpath(current, folder).count(os.sep) + (0 if current == folder else 1)
+                dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(current, d))
+                           and d.lower() not in ('engine', 'logs', 'sharedfolder', 'bstsharedfolder')]
+                visited += 1
+                if visited > 512:
+                    return list(dict.fromkeys(roots))
+                if depth > 3:
+                    dirs[:] = []
+                    continue
+                for d in list(dirs):
+                    if d.lower() == 'qmlcache':
+                        roots.append(os.path.join(current, d))
+                        dirs.remove(d)
+    return list(dict.fromkeys(roots))
+
+
+def _safe_cache_path(path):
+    current = os.path.abspath(path)
+    while True:
+        if os.path.islink(current):
+            return False
+        parent = os.path.dirname(current)
+        if parent == current:
+            return True
+        current = parent
+
+
+def clear_source_qml_cache(exe_path, source_names, identifiers=None):
+    """Delete only identified QV4 units in qmlcache folders for these sources."""
+    source_names = list(source_names or [])
+    if not exe_path or not source_names:
+        return 0
+    identifiers = list(identifiers or qml_runtime_identifiers(source_names))
+    removed = 0
+    budget = 4096
+    extensions = {'.qmlc', '.jsc', '.mjsc'}
+    for root in _qmlcache_roots(exe_path):
+        if budget <= 0 or not os.path.isdir(root) or not _safe_cache_path(root):
+            continue
+        for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+            depth = os.path.relpath(current, root).count(os.sep)
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(current, d))]
+            if depth >= 8:
+                dirs[:] = []
+            for filename in files:
+                if budget <= 0:
+                    break
+                budget -= 1
+                path = os.path.join(current, filename)
+                if os.path.splitext(filename)[1].lower() not in extensions or os.path.islink(path):
+                    continue
+                try:
+                    size = os.path.getsize(path)
+                    if size < 248:
+                        continue
+                    # mmap scans even very large cache units without a hard
+                    # byte ceiling or duplicating the whole file in memory.
+                    matched = False
+                    with open(path, 'rb') as fh:
+                        with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as unit:
+                            matched = (unit[:len(QV4_MAGIC)] == QV4_MAGIC
+                                       and bool(find_qv4_units(unit, source_names, identifiers)))
+                    if not matched:
+                        continue
+                    os.remove(path)
+                    removed += 1
+                except (OSError, ValueError, OverflowError):
+                    continue
+            if budget <= 0:
+                break
+    return removed
 
 
 def parse_pools(file_path):

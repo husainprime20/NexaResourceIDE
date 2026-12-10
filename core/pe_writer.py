@@ -1,21 +1,22 @@
 """
-NexaResource IDE — in-place patching of PE binaries (Qt resource slots).
+NexaResource IDE — atomic Qt resource writes for PE binaries.
 
-Qt resource pools reference payloads by absolute offsets, so a resource can
-never *grow* inside its slot. This module patches entries 1:1 in place:
+Try a Qt-compatible in-place refit first. If the new record cannot fit, the
+relocation engine appends it to a mapped PE section (a new section when header
+room exists, otherwise safe growth of the containing section). Both paths
+update the resource tree and verify the whole pool before touching disk.
 
 uncompressed (FLAG_FILE)
     [be32 stored_size][payload]
-    new payload must be ≤ stored_size; the stored_size field is rewritten and
-    the remainder of the slot is zeroed.
 
-compressed (FLAG_FILE_COMP, zlib or zstd on read — Qt emits either)
-    [be32 compressed_size][be32 uncompressed_size][compressed bytes]
-    new content is always written as zlib; recompression must fit the
-    original compressed slot, otherwise the patch is refused.
+compressed (FLAG_FILE_COMP)
+    [be32 stored_size][qCompress payload: be32 uncompressed_size + zlib stream]
+    writes use Qt's qCompress wire format, and the size includes its four-byte
+    prefix. Compression-level refits must fit the original stored slot; if not,
+    the payload is relocated without a resource-slot byte ceiling.
 
-Windows hard rule: NEVER open the target binary for writing. A running
-(or read-only / flagged) .exe will refuse the write (ERROR_INVALID_PARAMETER
+Windows hard rule: NEVER open the original target binary for writing. A running
+(or read-only / flagged) .exe may refuse replacement (ERROR_INVALID_PARAMETER
 → EINVAL, or ACCESS_DENIED). Instead we:
 
   1. write the complete new image to a temp file in the same directory
@@ -29,13 +30,16 @@ Windows hard rule: NEVER open the target binary for writing. A running
 Every public operation verifies the result by reading the file back.
 """
 
+import hashlib
 import os
 import shutil
 import stat
 import struct
 import zlib
 
-from core.qt_resources import FLAG_FILE, FLAG_FILE_COMP, in_range, read_be32
+from core.qt_resources import (
+    FLAG_FILE, FLAG_FILE_COMP, in_range, read_be32, qcompress_payload,
+)
 
 
 def backup_file(path, suffix=".bak"):
@@ -135,25 +139,19 @@ def replace_binary_atomic(path, data, backup_path=None):
 
 def _fit_candidates(content):
     """
-    Build (name, compressed_bytes) candidates for new resource content.
+    Build (name, qCompress_payload) candidates for Qt resource records.
 
-    The slot format stores no compression-type byte — Qt readers sniff zstd
-    first, then zlib — so any algorithm that decompresses correctly may be
-    written into the slot. We try a ladder (best last resort: zlib-9, which
-    is what older Qt emits) and keep the smallest output.
+    BlueStacks' Qt loader calls qUncompress() on the whole stored payload.
+    Therefore each candidate MUST be Qt's `[BE32 raw size][zlib stream]`
+    format; raw zlib or zstd streams may decode in our editor but are not
+    valid Qt resource payloads. Vary zlib's compression level only, retaining
+    the qCompress size prefix in every candidate and in the slot budget.
     """
-    candidates = []
-    try:
-        import zstandard as zstd
-        candidates.append(("zstd-22", zstd.ZstdCompressor(level=22).compress(content)))
-        candidates.append(("zstd-19", zstd.ZstdCompressor(level=19).compress(content)))
-        candidates.append(("zstd-15", zstd.ZstdCompressor(level=15).compress(content)))
-        candidates.append(("zstd-9", zstd.ZstdCompressor(level=9).compress(content)))
-        candidates.append(("zstd-3", zstd.ZstdCompressor(level=3).compress(content)))
-    except Exception:
-        pass
-    candidates.append(("zlib-9", zlib.compress(content, 9)))
-    return candidates
+    content = bytes(content)
+    return [
+        (f"qCompress-zlib-{level}", qcompress_payload(content, level))
+        for level in (9, 6, 3, 1)
+    ]
 
 
 def schedule_replace_on_reboot(target, source):
@@ -185,19 +183,37 @@ def stage_pending(target, image, cause):
     Windows to apply it on next reboot. Returns (staged_path_or_None, message).
     """
     staged = target + '.nexaresource-pending'
+    if not os.path.isfile(target + '.bak'):
+        return None, (f"staging refused: no .bak backup exists for {os.path.basename(target)}; "
+                      f"the target remains untouched")
+    tmp = staged + f'.{os.getpid()}.tmp'
     try:
-        with open(staged, 'wb') as fh:
+        with open(tmp, 'wb') as fh:
             fh.write(image)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, staged)
+        expected = hashlib.sha256(image).digest()
+        actual = hashlib.sha256()
+        with open(staged, 'rb') as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b''):
+                actual.update(chunk)
+        if actual.digest() != expected:
+            raise OSError('staged copy SHA-256 verification failed')
     except OSError as e2:
-        return None, (f"file is locked and the staged copy could not be written either ({e2}). "
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return None, (f"file is locked and the staged copy could not be written and verified ({e2}). "
                       f"Original untouched.")
     if schedule_replace_on_reboot(target, staged):
         return staged, (f"file is locked by the running process — patched image staged as "
                         f"{os.path.basename(staged)} and scheduled to be applied automatically "
-                        f"on the next reboot")
-    return staged, (f"file is locked by the running process — close the app (e.g. quit "
-                    f"BlueStacks) or run the IDE as administrator, then Rebuild. The patched "
-                    f"image is kept at {os.path.basename(staged)}")
+                        f"on the next reboot; the target remains unchanged until reboot")
+    return staged, (f"file is locked by the running process — the target remains unchanged. "
+                    f"Close BlueStacks/HD-Player.exe or run the IDE as administrator, then "
+                    f"Rebuild. The patched image is kept at {os.path.basename(staged)}")
 
 
 def patch_entry(data, file_info, new_content):
@@ -224,24 +240,27 @@ def patch_entry(data, file_info, new_content):
         return True, f"patched {len(new_content):,} bytes (slot {old_size:,})"
 
     if flags == FLAG_FILE_COMP:
-        old_compressed = read_be32(data, entry)
-        old_uncompressed = read_be32(data, entry + 4)
-        if not in_range(data, entry + 8, old_compressed):
-            return False, "compressed slot out of range — resource table may be inconsistent"
-        best_name, new_compressed = min(_fit_candidates(bytes(new_content)), key=lambda x: len(x[1]))
-        if len(new_compressed) > old_compressed:
-            shortfall = len(new_compressed) - old_compressed
-            return False, (f"rebuilt resource is {len(new_compressed):,} bytes compressed even after refit "
-                           f"({best_name}) — the slot only holds {old_compressed:,} (short by {shortfall:,}). "
-                           f"Original payload was {old_uncompressed:,} bytes; trim the edit.")
-        data[entry:entry + 4] = struct.pack(">I", len(new_compressed))
-        data[entry + 4:entry + 8] = struct.pack(">I", len(new_content))
-        data[entry + 8:entry + 8 + len(new_compressed)] = new_compressed
-        tail = old_compressed - len(new_compressed)
+        old_stored = read_be32(data, entry)
+        if not in_range(data, entry + 4, old_stored):
+            return False, "compressed Qt payload is out of range — resource table may be inconsistent"
+        old_uncompressed = read_be32(data, entry + 4) if old_stored >= 4 else 0
+        best_name, new_payload = min(_fit_candidates(bytes(new_content)), key=lambda x: len(x[1]))
+        if len(new_payload) > old_stored:
+            shortfall = len(new_payload) - old_stored
+            return False, (f"Qt qCompress payload is {len(new_payload):,} bytes after refit "
+                           f"({best_name}) — the resource slot only holds {old_stored:,} "
+                           f"(short by {shortfall:,}). Original source was "
+                           f"{old_uncompressed:,} bytes; relocate or reduce the edit.")
+        # The first word is the byte-size of the complete qCompress payload,
+        # including its own BE32 uncompressed-size prefix. This exact layout
+        # is what qUncompress(entry + 4, stored_size) in Qt expects.
+        data[entry:entry + 4] = struct.pack(">I", len(new_payload))
+        data[entry + 4:entry + 4 + len(new_payload)] = new_payload
+        tail = old_stored - len(new_payload)
         if tail:
-            data[entry + 8 + len(new_compressed):entry + 8 + old_compressed] = b"\x00" * tail
-        return True, (f"patched {len(new_content):,} bytes → {len(new_compressed):,} compressed "
-                      f"({best_name}, slot {old_compressed:,})")
+            data[entry + 4 + len(new_payload):entry + 4 + old_stored] = b"\x00" * tail
+        return True, (f"patched {len(new_content):,} bytes → {len(new_payload):,} Qt qCompress "
+                      f"({best_name}, slot {old_stored:,})")
 
     return False, f"entry is not a file resource (flags={flags}) — only QML/JS/images/text can be patched"
 
@@ -253,9 +272,10 @@ def patch_file(path, file_info, new_content):
     Verifies the patched file by reading the entry back; restores the .bak
     if verification fails.
 
-    If the edit cannot fit the resource's slot at best-fit compression, the
-    edit is relocated into a NEW appended section (no byte ceiling) via
-    core.pe_relocate instead of being refused.
+    If the Qt-compatible qCompress payload cannot fit the slot, the edit is
+    relocated into a mapped PE section via core.pe_relocate instead of being
+    refused. QML/JS timestamps and matching embedded/runtime caches are updated
+    before the atomic replace, so Qt—not just this editor—loads the source.
     """
     with open(path, "rb") as fh:
         data = bytearray(fh.read())
@@ -284,6 +304,14 @@ def patch_file(path, file_info, new_content):
     if not ok:
         return False, msg, None
 
+    # A valid resource rewrite is not enough if Qt continues loading a cached
+    # QV4 unit. Mirror the runtime invalidation performed by the native
+    # customizer before committing the image; refusal leaves the EXE untouched.
+    from core import qt_resources
+    runtime = qt_resources.prepare_resource_runtime(data, file_info)
+    if not runtime.get('ok'):
+        return False, runtime.get('error', 'Qt runtime cache invalidation failed'), None
+
     with open(path, "rb") as fh:
         if fh.read() == bytes(data):
             return True, "unchanged — content identical to what is already patched in", None
@@ -308,5 +336,13 @@ def patch_file(path, file_info, new_content):
         except Exception:
             return False, f"patch verification FAILED and restore failed — manual restore needed: {path}.bak", backup
 
+    cache_count = 0
+    if runtime.get('source_names'):
+        cache_count = qt_resources.clear_source_qml_cache(
+            path, runtime['source_names'], runtime.get('identifiers'))
+        msg += (f" · Qt runtime refreshed: {runtime.get('timestamps', 0)} source timestamp(s), "
+                f"{runtime.get('embedded_units', 0)} embedded QML cache(s), "
+                f"{runtime.get('raw_units', 0)} raw QV4 unit(s) invalidated, "
+                f"{cache_count} disk cache file(s) cleared")
     return True, f"{msg} · backup: {os.path.basename(backup)}", backup
 

@@ -30,6 +30,9 @@ jobs:
       - name: Bridge sanity check (pywebview api enumeration)
         run: python tools/check_bridge.py
 
+      - name: Qt-compatible writer and runtime-cache regression
+        run: python tools/check_qt_write.py
+
       - name: Embed YouTube API key (optional, from secret)
         shell: pwsh
         env:

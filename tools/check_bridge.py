@@ -23,6 +23,7 @@ EXPECTED = {
     'hello', 'current_path', 'poll',
     'start_scan', 'get_files', 'read_resource', 'preview_bytes',
     'extract_selected', 'extract_all', 'save_editor_copy',
+    'patch_resource', 'strip_aot',
     'win_minimize', 'win_toggle_max', 'win_close',
 }
 

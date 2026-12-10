@@ -96,7 +96,7 @@
   <span class="tool-sep"></span>
   <button class="tool-rebuild" id="toolRebuild" title="Rebuild — patch every edited tab back into the binary, strip QV4 bytecode, then re-scan (Ctrl+F7)"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.6-5.7M20 4v5h-5"/><path d="M20 12a8 8 0 0 1-13.6 5.7M4 20v-5h5"/></svg><span>Rebuild</span><kbd>Ctrl+F7</kbd></button>
   <button class="tool-pill" id="toolStrip" title="Strip AOT — invalidate embedded QV4 bytecode so Qt recompiles your QML edits (a .bak backup is written)"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/><circle cx="19" cy="17" r="2.4"/></svg>Strip AOT</button>
-  <button class="tool-pill accent" id="toolPatch" title="Patch — write the active tab back into the binary at its slot (F7). A .bak backup is written first"><svg viewBox="0 0 24 24"><path d="M14.5 4.5l5 5L9 20H4v-5z"/><path d="M12.5 6.5l5 5"/></svg>Patch<kbd>F7</kbd></button>
+  <button class="tool-pill accent" id="toolPatch" title="Patch — write and verify the active resource in the selected executable (F7). A .bak backup is kept first"><svg viewBox="0 0 24 24"><path d="M14.5 4.5l5 5L9 20H4v-5z"/><path d="M12.5 6.5l5 5"/></svg>Patch<kbd>F7</kbd></button>
   <span class="tool-spacer"></span>
   <span class="tool-status mono" id="toolStatus">READY</span>
 </div>

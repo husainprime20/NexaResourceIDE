@@ -27,7 +27,9 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
   Inspector / Output dock) persist.
 - **Binary loading** — open a PE file (Ctrl+O or drag & drop); scanned on a
   background thread with live Output-panel logging and PE architecture
-  detection. **No size limits** on payloads anywhere in the pipeline.
+  detection. Resource decoding, extraction and text editing have no arbitrary
+  50 MB / 512 KB byte caps; only lightweight SVG snippets and hex previews are
+  truncated for display.
 - **Pool browser** — every Qt resource pool found in the image is listed with
   version, file count, payload size and a deterministic sparkline.
 - **Resource tree** — collapsible directory tree with instant `/`-filter,
@@ -40,24 +42,32 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
   - SVG — rendered inline
   - Binary — hex view (colorized offsets / ASCII gutter)
   - Always-on inspector card: type chip, properties table, 96-byte hex preview
-- **Patch & Rebuild** — edits are tracked per tab (dirty dot). `F7` patches
-  the active tab back into the binary at its resource slot; `Ctrl+F7` /
-  **Rebuild** patches every edited tab, then strips QV4 bytecode and
-  re-scans. Edits are **refit** automatically: the engine re-encodes with a
-  zstd (22/19/15/9/3) + zlib-9 ladder and keeps the smallest output. If no
-  encoding fits the slot, the payload is **relocated** — either into a new
-  appended PE section (`.nres0`) when the headers have room for one more
-  section header, or by **growing the section that contains the pool**
-  (shifting later sections and the certificate table) when they don't — the
-  resource's pool node is repointed either way. Effectively **no byte
-  ceiling**, verified by whole-pool re-parse (every untouched resource must
-  read back byte-identical). Round-trip verification, first `.bak` kept,
-  atomic replace — works even on running executables; when the running
-  process blocks the replace, the patched image is staged and applied on the
-  next reboot (Windows session manager, needs admin).
-- **Strip AOT (QV4)** — invalidates embedded QV4 bytecode units in place so
-  Qt recompiles your QML/JS at runtime (`Tools → Strip AOT (QV4)`); `.bak`
-  backup written first.
+- **Patch & Rebuild** — edits are tracked per tab (dirty dot). `F7` writes
+  the active resource into the selected executable; `Ctrl+F7` / **Rebuild**
+  writes every edited tab, refreshes Qt's QML runtime caches and re-scans.
+  Compressed writes use Qt's actual `qCompress` envelope (big-endian
+  uncompressed-size prefix plus a zlib stream, refit levels 9/6/3/1)—never a
+  Python-only codec that the emulator cannot decode. If the Qt-compatible
+  payload cannot fit, it is **relocated** into a new appended PE section
+  (`.nres0`) when header room exists, or into a safely grown mapped section
+  when it does not. For QML/JS, the engine advances resource timestamps,
+  invalidates matching embedded QV4 cache resources/units and removes only
+  identified source units from BlueStacks' on-disk `qmlcache`. Whole-pool
+  verification checks the edited record and aliases, matching cache invalidation,
+  and byte-identity of unrelated resources; the bridge then re-opens the exact
+  selected path, rescans, decodes the edited resource and reports its disk
+  SHA-256. First `.bak` kept, atomic replace. The patch changes the executable
+  on disk, not a process already loaded into memory; restart BlueStacks to load
+  it. Close BlueStacks before writing when possible. If the target is locked
+  and a reboot replacement is scheduled, the target stays unchanged until
+  reboot (Windows session manager, needs admin). Any PE modification also
+  invalidates an existing Authenticode signature; the `.bak` remains the
+  original signed image.
+- **Strip AOT (QV4)** — invalidates embedded QV4 bytecode units so Qt
+  recompiles your QML/JS at next launch (`Tools → Strip AOT (QV4)`); `.bak`
+  backup written first and the on-disk candidate is verified. Close a running
+  BlueStacks/HD-Player process before using this action; a locked target is not
+  described as patched live.
 - **Extract** — dump selected resources (save dialog) or every payload from
   every pool (`Extract All…`) with a success modal + confetti.
 - **About with live profiles** — Settings → About shows the version/build and
@@ -201,10 +211,13 @@ branded multi-resolution `assets/icon.ico`, and embedded file metadata from
 
 ## Qt resource format
 
-The scanner looks for the Qt resource magic (`0x6E726573` — `nres`) inside the
-PE's `.rdata` (or other) sections and parses each pool: a tree of
-(name, offset, size, flags) entries referencing payload data that may be raw,
-zlib-compressed or zstd-compressed. See `core/qt_resources.py` and the C++
+The scanner reads explicit `qres` headers and validated
+`qRegisterResourceData` call sites (PE32 x86 and PE32+ x64), then parses each
+pool's tree of names and payload offsets. In compiled PE resources, compressed
+records use Qt's `qCompress` format: a BE32 stored-size word followed by a
+qCompress payload (BE32 uncompressed size + zlib stream). The standalone qres
+parser can also read externally flagged zstd payloads, but the PE patcher only
+writes formats Qt's runtime can load. See `core/qt_resources.py` and the C++
 reference files for the byte-level details.
 
 ## License

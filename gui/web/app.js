@@ -544,10 +544,11 @@ async function stripAot() {
   if (S.stripping) return toast('A Strip AOT run is already in progress…');
   if (!requireBinaryLoaded()) return;
   const file = $('#binName').textContent;
+  const target = $('#binSub').textContent || file;
   const ok = await confirmDialog({
     title: 'Strip AOT (QV4)', ok: 'Strip AOT',
-    body: `Invalidate every embedded QV4 bytecode unit inside ${file} so Qt recompiles your edited QML/JS at runtime. The binary is patched in place.`,
-    note: 'A .bak backup is written first · the image is swapped atomically, so a running player can be patched',
+    body: `Invalidate embedded QV4 bytecode in the selected executable at ${target}, so Qt recompiles QML/JS at next launch.`,
+    note: 'A .bak is kept · close BlueStacks/HD-Player.exe first; if replacement is blocked, no live target is patched',
   });
   if (!ok) return;
   S.stripping = true;
@@ -555,8 +556,10 @@ async function stripAot() {
     const r = await rpc('strip_aot');
     if (r && r.ok) {
       if (r.invalidated) {
-        const msg = `Strip AOT complete — ${r.invalidated} QV4 unit(s) invalidated`;
-        toast(msg); logLine('ok', msg + (r.backup ? ` · backup: ${r.backup}` : ''));
+        const msg = `Strip AOT complete — ${r.invalidated} QV4 unit(s) invalidated in ${r.target || target}`;
+        toast(msg);
+        logLine('ok', msg + (r.diskVerified ? ` · disk verified · SHA-256 ${r.afterSha256}` : '') +
+          (r.backup ? ` · backup: ${r.backup}` : ''));
       } else {
         toast('No live QV4 units found'); logLine('info', 'Strip AOT: nothing to invalidate — units already reference source or are packed differently.');
       }
@@ -578,17 +581,25 @@ async function patchSelected() {
   }
   const content = $('#editArea').value;
   const file = $('#binName').textContent;
+  const target = $('#binSub').textContent || file;
   const ok = await confirmDialog({
     title: 'Patch into binary', ok: 'Patch',
-    body: `Write the current ${t.title} buffer back into ${file} at its resource slot (in place).`,
-    note: t.dirty ? 'Binary is modified in place · a .bak backup is written first' : 'Tab looks unmodified — the write will be a harmless no-op',
+    body: `Write ${t.title} into the selected executable at its exact path: ${target}. Qt-compatible compression and QML runtime-cache invalidation are verified before success; restart BlueStacks to load the edit.`,
+    note: t.dirty ? 'A .bak is kept · this does not alter a running process in memory · if locked, the target stays unchanged until reboot' : 'Tab looks unmodified — the write will be a harmless no-op',
   });
   if (!ok) return;
   try {
     const r = await rpc('patch_resource', ref.poolIdx, ref.fileIdx, content);
     if (r && r.ok) {
       t.cache = t.cache || {}; t.cache.text = content; t.dirty = false; renderTabs();
-      toast('Patched ✓'); logLine('ok', `Patched ${t.title} — ${r.msg}${r.backup ? ' · backup: ' + r.backup : ''}`);
+      toast(r.diskVerified ? 'Disk verified · restart BlueStacks to load ✓' : 'Patched ✓');
+      logLine('ok', `Patched ${t.title} in ${r.target || file} — ${r.msg}${r.afterSha256 ? ' · SHA-256 ' + r.afterSha256 : ''}${r.backup ? ' · backup: ' + r.backup : ''}`);
+    } else if (r && r.stagedPath) {
+      const msg = r.scheduledForReboot
+        ? `Staged for next reboot — ${t.title}; the selected executable remains unchanged until reboot`
+        : `Target unchanged — staged copy saved for ${t.title}; close BlueStacks and retry the patch`;
+      toast(r.scheduledForReboot ? 'Staged · applies after reboot' : 'Target unchanged · close BlueStacks');
+      logLine('warn', `${msg}: ${r.stagedPath} · ${r.error || ''}`);
     } else {
       toast('Patch refused'); logLine('err', 'Patch refused: ' + ((r && r.error) || 'unknown error'));
     }
@@ -597,12 +608,13 @@ async function patchSelected() {
 async function rebuildAll() {
   if (S.rebuilding) return toast('Rebuild already running…');
   const file = $('#binName').textContent;
+  const target = $('#binSub').textContent || file;
   const dirty = S.tabs.filter(t => (t.kind === 'qml' || t.kind === 'text') && t.dirty && parseTabId(t.id));
-  if (!dirty.length) return toast('No modified tabs — edit a QML/JS resource, then Rebuild (Ctrl+F7) patches everything in place');
+  if (!dirty.length) return toast('No modified tabs — edit a QML/JS resource, then Rebuild (Ctrl+F7) writes it into the selected executable');
   const ok = await confirmDialog({
     title: 'Rebuild binary', ok: `Patch ${dirty.length} + Strip`,
-    body: `Write ${dirty.length} edited resource(s) back into ${file}, then strip QV4 bytecode so Qt recompiles them at runtime.`,
-    note: 'One .bak backup is kept next to the binary · files too big for their slot are skipped, the rest still patch',
+    body: `Write ${dirty.length} edited resource(s) into the executable at ${target}, refresh matching Qt QML caches, then strip remaining raw QV4 units. Restart BlueStacks after the write to load the edits.`,
+    note: 'Every patch is read back from this exact path · first .bak kept · this does not alter a running process in memory; a locked target stays unchanged until reboot',
   });
   if (!ok) return;
   S.rebuilding = true; $('#toolRebuild').classList.add('busy');
@@ -614,7 +626,11 @@ async function rebuildAll() {
       const r = await rpc('patch_resource', ref.poolIdx, ref.fileIdx, content);
       if (r && r.ok) {
         t.dirty = false; if (t.cache) t.cache.text = content;
-        results.push([t.title, true]); logLine('ok', `Rebuild patched ${t.title} — ${r.msg}`);
+        results.push([t.title, true]);
+        logLine('ok', `Rebuild patched ${t.title} in ${r.target || file} — ${r.msg}${r.afterSha256 ? ' · disk SHA-256 ' + r.afterSha256 : ''}`);
+      } else if (r && r.stagedPath) {
+        results.push([t.title, false]);
+        logLine('warn', `Rebuild staged ${t.title}; target remains unchanged until reboot — ${r.stagedPath} · ${r.error || ''}`);
       } else {
         results.push([t.title, false]); logLine('err', `Rebuild skipped ${t.title} — ${(r && r.error) || 'unknown error'}`);
       }
@@ -622,16 +638,22 @@ async function rebuildAll() {
       results.push([t.title, false]); logLine('err', `Rebuild failed on ${t.title} — ${e.message}`);
     }
   }
-  let stripMsg = 'strip skipped';
-  try {
-    const s = await rpc('strip_aot');
-    if (s && s.ok) { stripMsg = `${s.invalidated} QV4 unit(s) stripped`; logLine('ok', 'Rebuild strip — ' + stripMsg); }
-    else stripMsg = `strip failed (${(s && s.error) || 'unknown'})`;
-  } catch (e) { stripMsg = 'strip unavailable'; logLine('err', 'Rebuild strip failed — ' + e.message); }
+  let stripMsg = 'not run — one or more resource writes did not commit';
+  if (results.length && results.every(row => row[1])) {
+    try {
+      const s = await rpc('strip_aot');
+      if (s && s.ok) {
+        stripMsg = `${s.invalidated} QV4 unit(s) stripped`;
+        logLine('ok', `Rebuild strip — ${stripMsg}${s.diskVerified ? ` · ${s.target || target} · SHA-256 ${s.afterSha256}` : ''}`);
+      } else stripMsg = `strip failed (${(s && s.error) || 'unknown'})`;
+    } catch (e) { stripMsg = 'strip unavailable'; logLine('err', 'Rebuild strip failed — ' + e.message); }
+  } else {
+    logLine('warn', 'Rebuild left QV4 strip untouched because one or more resource writes failed or were staged; the selected target was not fully rebuilt.');
+  }
   renderTabs();
   $('#toolRebuild').classList.remove('busy'); S.rebuilding = false;
   const okN = results.filter(r => r[1]).length;
-  toast(`Rebuild done — ${okN}/${results.length} patched · ${stripMsg}`);
+  toast(`Rebuild done — ${okN}/${results.length} patched · ${stripMsg}${okN === results.length ? ' · restart BlueStacks to load' : ''}`);
   logLine('ok', `Rebuild complete — ${okN}/${results.length} patched, ${stripMsg}`);
   try { const p = await rpc('current_path'); if (p && p.path) startScan(p.path); } catch (_) {}
 }

@@ -12,6 +12,7 @@ exactly like the Boot Wallpaper Patcher reference UI does.
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import sys
@@ -147,6 +148,7 @@ class Api:
         self._data = None           # bytes of the loaded binary
         self._pools = []            # heavy pool dicts (with files)
         self._path = None
+        self._binary_write_lock = threading.RLock()
         self._scan = {'running': False, 'done': False, 'progress': 0, 'msg': '',
                       'error': None, 'fileName': None, 'filePath': None, 'pools': []}
         self._extract_done = None
@@ -176,18 +178,55 @@ class Api:
             raise IndexError(f'File index out of range: {file_index}')
         return files[file_index]
 
+    @staticmethod
+    def _match_disk_resource(pools, preferred_pool, info):
+        """Resolve a selected resource against a fresh on-disk scan."""
+        wanted_path = str(info.get('path') or info.get('name') or '')
+        wanted_path = wanted_path.replace('\\', '/').casefold()
+        wanted_node = info.get('node_index')
+        wanted_version = info.get('version')
+        wanted_data_rva = info.get('pool_data_rva')
+        path_matches = []
+        strong_matches = []
+        for pool_index, pool in enumerate(pools):
+            signature_match = (
+                wanted_version is not None and wanted_data_rva is not None
+                and int(pool.get('version', -1)) == int(wanted_version)
+                and int(pool.get('data_rva', -1)) == int(wanted_data_rva))
+            for item in pool.get('files', []):
+                item_path = str(item.get('path') or item.get('name') or '')
+                if item_path.replace('\\', '/').casefold() != wanted_path:
+                    continue
+                path_matches.append((pool_index, item))
+                node_matches = wanted_node is None or item.get('node_index') == wanted_node
+                if signature_match and node_matches:
+                    strong_matches.append((pool_index, item))
+        if len(strong_matches) == 1:
+            return strong_matches[0]
+        if not strong_matches and len(path_matches) == 1:
+            return path_matches[0]
+        if not strong_matches and len(path_matches) > 1 and 0 <= preferred_pool < len(pools):
+            preferred = [match for match in path_matches if match[0] == preferred_pool]
+            if len(preferred) == 1 and wanted_node is not None:
+                node_matches = [match for match in preferred
+                                if match[1].get('node_index') == wanted_node]
+                if len(node_matches) == 1:
+                    return node_matches[0]
+        return None, None
+
     def _read_raw(self, pool_index, file_index):
-        info = self._file_info(pool_index, file_index)
-        if self._data is None:
-            raise RuntimeError('No binary loaded')
-        raw = qt_resources.read_file(self._data, info)
-        if raw is None and info.get('compressed'):
-            # Fall back to the stored payload even if decompression failed
-            entry = info.get('entry_offset', 0)
-            size = info.get('size', 0)
-            if entry and size and qt_resources.in_range(self._data, entry + 4, size):
-                raw = bytes(self._data[entry + 4: entry + 4 + size])
-        return info, raw
+        with self._binary_write_lock:
+            info = self._file_info(pool_index, file_index)
+            if self._data is None:
+                raise RuntimeError('No binary loaded')
+            raw = qt_resources.read_file(self._data, info)
+            if raw is None and info.get('compressed'):
+                # Fall back to the stored payload even if decompression failed
+                entry = info.get('entry_offset', 0)
+                size = info.get('size', 0)
+                if entry and size and qt_resources.in_range(self._data, entry + 4, size):
+                    raw = bytes(self._data[entry + 4: entry + 4 + size])
+            return dict(info), raw
 
     # ── lifecycle / housekeeping ───────────────────────────────────
     def hello(self):
@@ -289,6 +328,12 @@ class Api:
         return result[0] if isinstance(result, (list, tuple)) else str(result)
 
     def _scan_worker(self, path):
+        # Serialize file loading/rescans with executable writes so a stale scan
+        # cannot overwrite the bridge's refreshed pool offsets mid-patch.
+        with self._binary_write_lock:
+            return self._scan_worker_locked(path)
+
+    def _scan_worker_locked(self, path):
         t0 = time.time()
         try:
             self._log('info', f'Opening {path}…')
@@ -339,6 +384,10 @@ class Api:
 
     # ── data queries ───────────────────────────────────────────────
     def get_files(self, pool_index):
+        with self._binary_write_lock:
+            return self._get_files_locked(pool_index)
+
+    def _get_files_locked(self, pool_index):
         try:
             idx = int(pool_index)
         except (TypeError, ValueError):
@@ -376,10 +425,10 @@ class Api:
             return {'kind': 'image', 'name': name, 'size': size, 'svgText': text[:TEXT_LIMIT],
                     'dataUrl': f'data:image/svg+xml;base64,{b64}'}
         if ext in TEXT_EXTS:
-            text = raw[:TEXT_LIMIT].decode('utf-8', errors='replace')
-            truncated = len(raw) > TEXT_LIMIT
-            if truncated:
-                text += '\n\n… (truncated — payload exceeds 512 KB)'
+            # Editors receive the complete resource. TEXT_LIMIT is reserved
+            # for lightweight SVG snippets/previews; truncating QML here would
+            # turn a harmless edit into an accidental partial-file overwrite.
+            text = raw.decode('utf-8', errors='replace')
             return {'kind': 'text', 'name': name, 'size': size, 'text': text,
                     'lang': ext.lstrip('.') or 'txt'}
         # Binary → hex view of the head, plus a note
@@ -421,17 +470,29 @@ class Api:
         return {'path': target}
 
     def extract_all(self):
-        if not self._path or not self._pools:
-            return {'started': False, 'error': 'Open a binary first'}
+        with self._binary_write_lock:
+            if not self._path or not self._pools:
+                return {'started': False, 'error': 'Open a binary first'}
         dest = self._pick_folder_dialog()
         if not dest:
             return {'started': False}
-        src = self._path
-        pools = list(self._pools)
-        threading.Thread(target=self._extract_worker, args=(src, pools, dest), daemon=True).start()
+        with self._binary_write_lock:
+            src = self._path
+        threading.Thread(target=self._extract_worker, args=(src, dest), daemon=True).start()
         return {'started': True, 'dir': dest}
 
-    def _extract_worker(self, src, pools, dest):
+    def _extract_worker(self, src, dest):
+        with self._binary_write_lock:
+            try:
+                pools = qt_resources.scan_resources(src)
+            except Exception as exc:
+                self._log('err', f'Extract All could not rescan {src}: {exc}')
+                with self._lock:
+                    self._extract_done = {'done': True, 'count': 0, 'dir': dest, 'error': str(exc)}
+                return
+            return self._extract_worker_locked(src, pools, dest)
+
+    def _extract_worker_locked(self, src, pools, dest):
         total = 0
         try:
             for i, pool in enumerate(pools):
@@ -478,8 +539,12 @@ class Api:
         }
 
     def strip_aot(self):
+        with self._binary_write_lock:
+            return self._strip_aot_locked()
+
+    def _strip_aot_locked(self):
         """
-        Invalidate embedded QV4 bytecode units in the loaded binary, in place.
+        Invalidate embedded QV4 bytecode units in the loaded binary.
 
         Always writes a `.bak` next to the binary first (once per file). The
         caller (UI) is expected to confirm with the user before invoking this.
@@ -490,13 +555,16 @@ class Api:
         path = self._path
         if not path:
             return {'ok': False, 'error': 'Open a binary first'}
-        if not os.path.exists(path):
-            return {'ok': False, 'error': 'File no longer exists: ' + path}
+        target_path = os.path.abspath(path)
+        if not os.path.exists(target_path):
+            return {'ok': False, 'error': 'File no longer exists: ' + target_path}
         try:
-            with open(path, 'rb') as fh:
-                data = bytearray(fh.read())
+            with open(target_path, 'rb') as fh:
+                before_bytes = fh.read()
+            data = bytearray(before_bytes)
         except OSError as exc:
-            return {'ok': False, 'error': f'Cannot read {path}: {exc}'}
+            return {'ok': False, 'error': f'Cannot read {target_path}: {exc}'}
+        before_hash = hashlib.sha256(before_bytes).hexdigest()
 
         try:
             invalidated = qt_resources.invalidate_qv4_units(data)
@@ -508,29 +576,60 @@ class Api:
             self._log('info', f'Strip AOT: no live QV4 units found in {os.path.basename(path)} — nothing to invalidate')
             return {'ok': True, 'invalidated': 0, 'backup': None}
 
+        from core import pe_writer
         try:
-            from core import pe_writer
-            backup = pe_writer.replace_binary_atomic(path, bytes(data))
+            backup = pe_writer.replace_binary_atomic(target_path, bytes(data))
+            with open(target_path, 'rb') as fh:
+                disk_bytes = fh.read()
+            if disk_bytes != bytes(data):
+                raise RuntimeError('on-disk image differs from the invalidated candidate')
         except Exception as exc:
-            traceback.print_exc()
-            return {'ok': False, 'error': f'Strip failed: {exc}'}
+            try:
+                with open(target_path, 'rb') as fh:
+                    current = fh.read()
+                if current != before_bytes:
+                    pe_writer.replace_binary_atomic(target_path, before_bytes)
+                with open(target_path, 'rb') as fh:
+                    restored = fh.read()
+                if restored != before_bytes:
+                    raise OSError('pre-strip image restoration did not verify')
+                self._data = before_bytes
+                return {'ok': False,
+                        'error': f'Strip failed: {exc}; pre-strip image restored. Close BlueStacks/HD-Player.exe and retry if the file is locked.',
+                        'target': target_path, 'restored': True,
+                        'backup': target_path + '.bak' if os.path.exists(target_path + '.bak') else None}
+            except Exception as restore_exc:
+                self._data = None
+                self._pools = []
+                return {'ok': False,
+                        'error': f'Strip failed: {exc}; restoration failed: {restore_exc}. Manual recovery may be needed from {target_path}.bak',
+                        'target': target_path, 'restored': False,
+                        'backup': target_path + '.bak'}
 
-        self._data = bytes(data)
-        self._log('ok', f'Strip AOT: invalidated {invalidated} QV4 unit(s) in {os.path.basename(path)} (backup: {os.path.basename(backup)})')
+        self._data = disk_bytes
+        self._path = target_path
+        after_hash = hashlib.sha256(disk_bytes).hexdigest()
+        self._log('ok', f'Strip AOT: invalidated {invalidated} QV4 unit(s) in {target_path} '
+                        f'(SHA-256 {before_hash[:12]} → {after_hash[:12]}, backup: {os.path.basename(backup)})')
         self._log('info', 'Qt will recompile the QML from source on next launch — edits now take effect at runtime')
-        return {'ok': True, 'invalidated': int(invalidated), 'backup': backup}
+        return {'ok': True, 'invalidated': int(invalidated), 'backup': backup,
+                'target': target_path, 'diskVerified': True,
+                'beforeSha256': before_hash, 'afterSha256': after_hash}
 
     def patch_resource(self, pool_index, file_index, content):
+        with self._binary_write_lock:
+            return self._patch_resource_locked(pool_index, file_index, content)
+
+    def _patch_resource_locked(self, pool_index, file_index, content):
         """
-        Write `content` back into the binary at the resource's slot — in
-        place when it fits (best-fit zstd/zlib ladder), otherwise via a new
-        appended PE section (`.nres0`) with the resource's pool node
-        repointed at it — no byte ceiling. Safety rails: first `.bak` kept,
-        atomic replace (never opens the original for writing), round-trip
-        verification of the WHOLE pool with restore-on-failure. If the file
-        is locked by a running process, the patched image is staged and
-        scheduled to be applied on the next reboot (needs admin) — or the
-        user closes the app and rebuilds.
+        Write `content` into the selected on-disk PE resource. Compressed
+        records use the qCompress format the Qt runtime actually consumes;
+        oversized data is relocated into mapped PE storage. For QML/JS, source
+        timestamps, embedded QV4 units and identified on-disk caches are
+        refreshed before the image is committed. The writer keeps the first
+        `.bak`, atomically replaces the selected path, then reads the exact
+        resource back from disk and verifies it before reporting success. If
+        the file is locked, it reports the staged/reboot path instead.
         """
         if not HAVE_CORE:
             return {'ok': False, 'error': 'core modules failed to import'}
@@ -551,25 +650,137 @@ class Api:
         except UnicodeEncodeError as exc:
             return {'ok': False, 'error': f'Content is not valid UTF-8: {exc}'}
 
-        from core import pe_writer
-        ok, msg, backup = pe_writer.patch_file(path, info, new_bytes)
-        if not ok:
-            self._log('err', f'Patch refused: {msg}')
-            return {'ok': False, 'error': msg}
-
-        # keep the in-memory image in sync so subsequent strips/reads see truth
+        target_path = os.path.abspath(path)
         try:
-            with open(path, 'rb') as fh:
-                self._data = fh.read()
-        except OSError:
-            pass
+            with open(target_path, 'rb') as fh:
+                before_bytes = fh.read()
+        except OSError as exc:
+            return {'ok': False, 'error': f'Cannot read target binary {target_path}: {exc}'}
+        before_hash = hashlib.sha256(before_bytes).hexdigest()
+
+        # A prior process, external tool, or previous relocation may have
+        # changed raw offsets since the UI loaded this resource. Resolve the
+        # selected path against a fresh scan of the exact target before giving
+        # any offsets to the writer; never trust a stale editor-only snapshot.
+        try:
+            disk_pools = qt_resources.scan_resources(target_path)
+        except Exception as exc:
+            return {'ok': False,
+                    'error': f'Cannot rescan selected executable {target_path} before patch: {exc}',
+                    'target': target_path, 'written': False}
+        fresh_pool_index, fresh_info = self._match_disk_resource(disk_pools, pi, info)
+        if fresh_info is None:
+            return {'ok': False,
+                    'error': f'The selected resource {info.get("path") or info.get("name")} no longer matches {target_path}. Re-open/rescan the binary before patching.',
+                    'target': target_path, 'written': False}
+        pi, info = fresh_pool_index, dict(fresh_info)
+        self._pools = disk_pools
+        self._data = before_bytes
+        self._path = target_path
+
+        from core import pe_writer
+
+        def fail_and_restore(reason, reported_path=None):
+            """Never leave an unverified candidate as the current target."""
+            changed = False
+            try:
+                with open(target_path, 'rb') as fh:
+                    current = fh.read()
+                changed = current != before_bytes
+                if changed:
+                    pe_writer.replace_binary_atomic(target_path, before_bytes)
+                with open(target_path, 'rb') as fh:
+                    restored = fh.read()
+                if restored != before_bytes:
+                    raise OSError('restored target bytes still differ from the pre-write image')
+                self._data = before_bytes
+                self._path = target_path
+                try:
+                    self._pools = qt_resources.scan_resources(target_path)
+                except Exception:
+                    # The pre-write scan already refreshed this metadata, and
+                    # the byte-for-byte restore makes it valid again.
+                    pass
+                state = 'pre-write image restored' if changed else 'target unchanged'
+                message = f'{reason} ({state})'
+                self._log('err', f'{message}: {target_path}')
+                return {'ok': False, 'error': message, 'target': target_path,
+                        'written': changed, 'restored': True, 'backup':
+                        (target_path + '.bak') if os.path.exists(target_path + '.bak') else None,
+                        'staged': reported_path if reported_path and
+                        reported_path.endswith('.nexaresource-pending') else None}
+            except Exception as restore_exc:
+                self._data = None
+                self._pools = []
+                message = (f'{reason}; could not restore/verify the pre-write image: {restore_exc}. '
+                           f'Manual recovery may be required from {target_path}.bak')
+                self._log('err', message)
+                staged = (reported_path if reported_path and
+                          reported_path.endswith('.nexaresource-pending') else None)
+                return {'ok': False, 'error': message, 'target': target_path,
+                        'written': changed, 'restored': False,
+                        'backup': target_path + '.bak', 'staged': staged}
+
+        try:
+            ok, msg, backup = pe_writer.patch_file(target_path, info, new_bytes)
+        except Exception as exc:
+            return fail_and_restore(f'Patch backend raised: {exc}')
+        if not ok:
+            result = fail_and_restore(msg, backup)
+            if result.get('restored'):
+                state = ('pre-write image restored' if result.get('written') else 'target unchanged')
+                result['error'] = f'{msg} — {state}'
+            else:
+                result['error'] = msg + ' — restoration failed; see recovery details'
+            if result.get('staged'):
+                result['stagedPath'] = result['staged']
+                result['scheduledForReboot'] = 'scheduled to be applied automatically on the next reboot' in msg
+                result['targetUnchangedUntilReboot'] = bool(result['scheduledForReboot'])
+            return result
+
+        # Independently re-open and rescan the actual selected path. Relocation
+        # can change a resource's raw entry offset, so verification must use the
+        # freshly discovered node, not the pre-write `info` object.
+        try:
+            with open(target_path, 'rb') as fh:
+                disk_bytes = fh.read()
+            self._data = disk_bytes
+            self._path = target_path
+            after_hash = hashlib.sha256(disk_bytes).hexdigest()
+            refreshed_pools = qt_resources.scan_resources(target_path)
+
+            wanted_path = str(info.get('path') or info.get('name') or '').casefold()
+            wanted_node = info.get('node_index')
+            pool_order = [pi] if 0 <= pi < len(refreshed_pools) else []
+            pool_order += [i for i in range(len(refreshed_pools)) if i not in pool_order]
+            fresh_info = None
+            for candidate_pool in pool_order:
+                candidates = refreshed_pools[candidate_pool].get('files', [])
+                matches = [item for item in candidates
+                           if str(item.get('path') or item.get('name') or '').casefold() == wanted_path]
+                if wanted_node is not None:
+                    fresh_info = next((item for item in matches
+                                       if item.get('node_index') == wanted_node), None)
+                if fresh_info is None and len(matches) == 1:
+                    fresh_info = matches[0]
+                if fresh_info is not None:
+                    break
+            if fresh_info is None:
+                raise RuntimeError(f'Cannot rediscover {info.get("path") or info.get("name")} after the write')
+
+            roundtrip = qt_resources.read_file(disk_bytes, fresh_info)
+            if roundtrip != new_bytes:
+                raise RuntimeError('fresh on-disk resource bytes do not match the edited content')
+            self._pools = refreshed_pools
+        except Exception as exc:
+            return fail_and_restore(
+                f'Independent on-disk verification failed for {target_path}: {exc}')
 
         name = info.get('name') or info.get('path') or 'resource'
-        if backup:
-            self._log('ok', f'Patched {name} into {os.path.basename(path)} — {msg}')
-        else:
-            self._log('info', f'{name}: {msg}')
-        return {'ok': True, 'msg': msg, 'backup': backup}
+        self._log('ok', f'Patched {name} in {target_path} — disk SHA-256 {before_hash[:12]} → {after_hash[:12]} — {msg}')
+        return {'ok': True, 'msg': msg, 'backup': backup,
+                'target': target_path, 'diskVerified': True,
+                'beforeSha256': before_hash, 'afterSha256': after_hash}
 
     def live_profile(self, discord_id=None, github=None, yt_handle=None, yt_key=None):
         """
