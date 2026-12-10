@@ -779,4 +779,13 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception:
+        import traceback
+        details = traceback.format_exc()
+        escaped = (details.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+                   .replace(':', '%3A').replace(',', '%2C'))
+        print('::error file=tools/check_qt_write.py,title=Qt regression traceback::' + escaped,
+              flush=True)
+        raise
