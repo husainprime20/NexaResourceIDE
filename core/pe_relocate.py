@@ -20,8 +20,8 @@ PE storage and pointing every alias node at it. Two strategies are tried:
   5. Re-parse EVERY file in the pool and verify the edit, matching aliases,
      cache invalidations, and byte-identity of unrelated resources.
   6. Keep the first `.bak` and atomically replace the target; verify the exact
-     on-disk result. A locked target is left unchanged and may be staged for
-     reboot-time replacement, which must not be described as a live patch.
+     on-disk result. A locked target is left unchanged; no unvalidated
+     reboot-time replacement is queued.
 
 All PE structure edits are minimal, local, and guarded; if any invariant
 fails we raise RelocationError and the caller leaves the file alone.
@@ -565,8 +565,7 @@ def relocate_file(path, file_info, new_content, backup_path=None):
     try:
         backup = pe_writer.replace_binary_atomic(path, new_image, backup_path=backup_path)
     except OSError as exc:
-        staged, msg = pe_writer.stage_pending(path, new_image, exc)
-        return False, msg, staged
+        return False, pe_writer.locked_target_error(path, exc), None
 
     # commit the updated slot info into the caller's file_info so later
     # reads/patches see the truth without a full re-scan

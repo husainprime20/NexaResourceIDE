@@ -44,30 +44,31 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
   - Always-on inspector card: type chip, properties table, 96-byte hex preview
 - **Patch & Rebuild** — edits are tracked per tab (dirty dot). `F7` writes
   the active resource into the selected executable; `Ctrl+F7` / **Rebuild**
-  writes every edited tab, refreshes Qt's QML runtime caches and re-scans.
-  Compressed writes use Qt's actual `qCompress` envelope (big-endian
-  uncompressed-size prefix plus a zlib stream, refit levels 9/6/3/1)—never a
-  Python-only codec that the emulator cannot decode. If the Qt-compatible
-  payload cannot fit, it is **relocated** into a new appended PE section
-  (`.nres0`) when header room exists, or into a safely grown mapped section
-  when it does not. For QML/JS, the engine advances resource timestamps,
-  invalidates matching embedded QV4 cache resources/units and removes only
-  identified source units from BlueStacks' on-disk `qmlcache`. Whole-pool
-  verification checks the edited record and aliases, matching cache invalidation,
-  and byte-identity of unrelated resources; the bridge then re-opens the exact
-  selected path, rescans, decodes the edited resource and reports its disk
-  SHA-256. First `.bak` kept, atomic replace. The patch changes the executable
-  on disk, not a process already loaded into memory; restart BlueStacks to load
-  it. Close BlueStacks before writing when possible. If the target is locked
-  and a reboot replacement is scheduled, the target stays unchanged until
-  reboot (Windows session manager, needs admin). Any PE modification also
-  invalidates an existing Authenticode signature; the `.bak` remains the
+  writes each edited tab and refreshes only matching Qt QML runtime caches.
+  Rebuild does **not** strip unrelated QV4 units: doing so can prevent startup
+  when the binary does not contain the corresponding source files. Compressed
+  writes use Qt's actual `qCompress` envelope (big-endian uncompressed-size
+  prefix plus a zlib stream, refit levels 9/6/3/1)—never a Python-only codec
+  that the emulator cannot decode. If the Qt-compatible payload cannot fit,
+  it is **relocated** into a new appended PE section (`.nres0`) when header
+  room exists, or into a safely grown mapped section when it does not. For
+  QML/JS, the engine advances resource timestamps, invalidates matching
+  embedded QV4 cache resources/units and removes only identified source units
+  from BlueStacks' on-disk `qmlcache`. The writer independently parses the
+  candidate PE/resource pool and checks edited aliases, matching cache
+  invalidation and unchanged unrelated resources before commit; the bridge
+  then reopens the exact selected path, rescans, reads the edited resource
+  back and reports its disk SHA-256. First `.bak` kept, atomic replace. A
+  locked target is refused—no reboot-time replacement is queued. **Disk
+  verification is not a runtime launch test**: close/restart BlueStacks and
+  verify the UI yourself; restore the `.bak` if it fails. Any PE modification
+  also invalidates an existing Authenticode signature; the `.bak` remains the
   original signed image.
-- **Strip AOT (QV4)** — invalidates embedded QV4 bytecode units so Qt
-  recompiles your QML/JS at next launch (`Tools → Strip AOT (QV4)`); `.bak`
-  backup written first and the on-disk candidate is verified. Close a running
-  BlueStacks/HD-Player process before using this action; a locked target is not
-  described as patched live.
+- **Strip ALL AOT (advanced)** — manually invalidates every embedded QV4
+  bytecode unit and may prevent startup if matching QML/JS sources are absent.
+  It is deliberately separate from Patch/Rebuild and should only be used with
+  a tested recovery plan. The `.bak` and on-disk bytes are verified, but the
+  emulator is not launched.
 - **Extract** — dump selected resources (save dialog) or every payload from
   every pool (`Extract All…`) with a success modal + confetti.
 - **About with live profiles** — Settings → About shows the version/build and

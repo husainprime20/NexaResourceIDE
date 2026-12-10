@@ -68,10 +68,10 @@
   </div>
   <div class="menu"><button class="menu-btn" data-menu="mTools">Tools</button>
     <div class="menu-pop" id="mTools" role="menu">
-      <button class="mi" data-cmd="stripAot"><span>Strip AOT (QV4)</span><kbd></kbd></button>
+      <button class="mi" data-cmd="stripAot"><span>Strip ALL AOT (advanced)</span><kbd></kbd></button>
       <div class="mi-sep"></div>
       <button class="mi" data-cmd="patch"><span>Patch</span><kbd>F7</kbd></button>
-      <button class="mi" data-cmd="rebuild"><span>Rebuild (patch + strip)</span><kbd>Ctrl+F7</kbd></button>
+      <button class="mi" data-cmd="rebuild"><span>Rebuild edited resources</span><kbd>Ctrl+F7</kbd></button>
     </div>
   </div>
   <div class="menu"><button class="menu-btn" data-menu="mHelp">Help</button>
@@ -94,9 +94,9 @@
   <button class="tool-btn" id="toolExtract" title="Extract all resources to a folder"><svg viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M4 17v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></button>
   <button class="tool-btn" id="toolSave" title="Save patch as… (Ctrl+S)"><svg viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg></button>
   <span class="tool-sep"></span>
-  <button class="tool-rebuild" id="toolRebuild" title="Rebuild — patch every edited tab back into the binary, strip QV4 bytecode, then re-scan (Ctrl+F7)"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.6-5.7M20 4v5h-5"/><path d="M20 12a8 8 0 0 1-13.6 5.7M4 20v-5h5"/></svg><span>Rebuild</span><kbd>Ctrl+F7</kbd></button>
-  <button class="tool-pill" id="toolStrip" title="Strip AOT — invalidate embedded QV4 bytecode so Qt recompiles your QML edits (a .bak backup is written)"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/><circle cx="19" cy="17" r="2.4"/></svg>Strip AOT</button>
-  <button class="tool-pill accent" id="toolPatch" title="Patch — write and verify the active resource in the selected executable (F7). A .bak backup is kept first"><svg viewBox="0 0 24 24"><path d="M14.5 4.5l5 5L9 20H4v-5z"/><path d="M12.5 6.5l5 5"/></svg>Patch<kbd>F7</kbd></button>
+  <button class="tool-rebuild" id="toolRebuild" title="Rebuild — patch edited resources and refresh only their matching QML caches; unrelated AOT units stay intact (Ctrl+F7)"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.6-5.7M20 4v5h-5"/><path d="M20 12a8 8 0 0 1-13.6 5.7M4 20v-5h5"/></svg><span>Rebuild</span><kbd>Ctrl+F7</kbd></button>
+  <button class="tool-pill" id="toolStrip" title="Advanced: invalidate every embedded QV4 unit; can prevent startup if matching QML/JS sources are absent. Patching already refreshes only matching units."><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/><circle cx="19" cy="17" r="2.4"/></svg>Strip AOT</button>
+  <button class="tool-pill accent" id="toolPatch" title="Patch — write the active resource and verify its bytes/PE structure on disk (F7). Runtime launch is not tested; a .bak is kept first"><svg viewBox="0 0 24 24"><path d="M14.5 4.5l5 5L9 20H4v-5z"/><path d="M12.5 6.5l5 5"/></svg>Patch<kbd>F7</kbd></button>
   <span class="tool-spacer"></span>
   <span class="tool-status mono" id="toolStatus">READY</span>
 </div>
@@ -283,7 +283,7 @@
       <div><kbd>F5</kbd><span>Analyze / re-scan</span></div>
       <div><kbd>Ctrl+S</kbd><span>Save patch as…</span></div>
       <div><kbd>F7</kbd><span>Patch active tab into binary</span></div>
-      <div><kbd>Ctrl+F7</kbd><span>Rebuild — patch all edits + strip AOT</span></div>
+      <div><kbd>Ctrl+F7</kbd><span>Rebuild — patch edited resources; keep unrelated AOT intact</span></div>
       <div><kbd>Ctrl+W</kbd><span>Close active tab</span></div>
       <div><kbd>Ctrl+K</kbd><span>Command palette</span></div>
       <div><kbd>Ctrl+F</kbd><span>Filter resources</span></div>

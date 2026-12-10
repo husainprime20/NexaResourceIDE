@@ -3100,19 +3100,21 @@ class NexaResourceIDE(QMainWindow):
             return
 
         target = result.get('target') or self.file_path or 'selected binary'
-        if result.get('ok'):
-            message = result.get('msg') or 'Resource written and independently verified from disk.'
+        if result.get('ok') and result.get('diskVerified'):
+            message = result.get('msg') or 'Resource bytes and PE/resource structure verified from disk; runtime not tested.'
             backup = result.get('backup')
             details = f"{message}\n\nTarget: {target}"
             if backup:
                 details += f"\nBackup: {backup}"
-            details += "\n\nRestart the target application to load the patched resource."
-            self.status_pill.setText("●  PATCHED")
+            details += ("\n\nThe edited resource bytes and PE/resource structure were verified on disk. "
+                        "The emulator was not launched or runtime-tested. Close/restart it and test; "
+                        "restore the .bak if startup or rendering fails.")
+            self.status_pill.setText("●  DISK VERIFIED")
             self.status_pill.setObjectName("status_pill")
-            self.status_bar.showMessage("Patch verified from disk")
-            self.status_msg.setText(f"Patch verified: {os.path.basename(target)} — restart target app to load")
-            self.log(f"PATCH VERIFIED: {message} — target: {target} — backup: {backup or 'existing/unchanged'}")
-            QMessageBox.information(self, "Patch Verified", details)
+            self.status_bar.showMessage("Disk resource verified; runtime not tested")
+            self.status_msg.setText(f"Disk verified: {os.path.basename(target)} — runtime not tested")
+            self.log(f"DISK VERIFIED ONLY (runtime not tested): {message} — target: {target} — backup: {backup or 'existing/unchanged'}")
+            QMessageBox.information(self, "Disk Patch Verified", details)
             self.start_scan(target)
             return
 

@@ -456,6 +456,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix='nexa-qt-write-') as temp:
         exe = os.path.join(temp, 'HD-Player.exe')
         original_image, _link = make_pe_pool(exe)
+        # A raw QV4 unit unrelated to the edited source must remain valid. The
+        # targeted patch path must never behave like the former Rebuild-wide
+        # strip that invalidated every embedded unit in the PE.
+        unrelated_unit = make_qv4_unit('UnrelatedPanel.qml')
+        with open(exe, 'ab') as fh:
+            fh.write(b'\0' * 16 + unrelated_unit + b'\0' * 16)
+        with open(exe, 'rb') as fh:
+            original_image = fh.read()
         api = Api()
         api._path = exe
         api._data = original_image
@@ -481,6 +489,8 @@ def main():
         new_source = b'Window { property color primary100: "#13c7a4" }\n'
         result = api.patch_resource(0, source_index, new_source.decode('utf-8'))
         assert result['ok'] and result['diskVerified'], result
+        assert result['runtimeVerified'] is False
+        assert 'resource bytes' in result['verificationScope']
         message, backup = result['msg'], result['backup']
         assert result['target'] == os.path.abspath(exe)
         with open(exe, 'rb') as fh:
@@ -492,6 +502,11 @@ def main():
         bridge_files = api.get_files(0)['files']
         assert {item['path'] for item in bridge_files} >= set(current)
         assert qt_resources.read_file(patched_image, current['PlrSidebar.qml']) == sibling_before
+        unrelated_pos = patched_image.find(unrelated_unit)
+        assert unrelated_pos >= 0, 'unrelated raw QV4 unit was removed'
+        assert qt_resources.read_le32(patched_image, unrelated_pos + 8) == 1, \
+            'unrelated raw QV4 unit was invalidated by a targeted resource patch'
+        assert qt_resources.find_qv4_units(patched_image, ['UnrelatedPanel.qml']) == [unrelated_pos]
         invalidated = qt_resources.read_file(patched_image, current['UiSettingsWindow.qmlc'])
         assert invalidated is not None and invalidated.startswith(qt_resources.QV4_MAGIC)
         assert qt_resources.read_le32(invalidated, 8) == 0
@@ -665,6 +680,36 @@ def main():
         pe.close()
         assert result['backup'] and open(result['backup'], 'rb').read() == original_image
 
+    # Candidate PE/resource-pool validation happens before replace: when an
+    # independent parser rejects the candidate, neither the EXE nor a backup
+    # is changed.
+    with tempfile.TemporaryDirectory(prefix='nexa-candidate-refusal-') as temp:
+        exe = os.path.join(temp, 'HD-Player.exe')
+        original_image, _link = make_pe_pool(exe)
+        api = Api()
+        api._path = exe
+        api._data = original_image
+        api._pools = qt_resources.scan_resources(exe)
+        source_index = next(i for i, f in enumerate(api._pools[0]['files'])
+                            if f['path'] == 'UiSettingsWindow.qml')
+        from core import pe_relocate
+        real_verify = pe_relocate._verify_whole_pool
+
+        def reject_candidate(*_args, **_kwargs):
+            raise pe_relocate.RelocationError('simulated PE/resource invariant failure')
+
+        pe_relocate._verify_whole_pool = reject_candidate
+        try:
+            result = api.patch_resource(
+                0, source_index, 'Window { property bool invalidCandidate: true }\\n')
+        finally:
+            pe_relocate._verify_whole_pool = real_verify
+        assert not result['ok'] and not result['written'] and result['restored'], result
+        assert 'candidate failed independent PE/resource validation' in result['error'], result
+        with open(exe, 'rb') as fh:
+            assert fh.read() == original_image
+        assert not os.path.exists(exe + '.bak')
+
     # A bridge rescan failure after a writer commit must roll back to the exact
     # pre-call image instead of leaving a frontend-only/partially verified edit.
     with tempfile.TemporaryDirectory(prefix='nexa-bridge-rollback-') as temp:
@@ -697,21 +742,9 @@ def main():
             assert fh.read() == original_image
         assert result['backup'] and open(result['backup'], 'rb').read() == original_image
 
-    # Reboot staging is never allowed to bypass the .bak safety requirement.
-    with tempfile.TemporaryDirectory(prefix='nexa-stage-backup-') as temp:
-        target = os.path.join(temp, 'HD-Player.exe')
-        with open(target, 'wb') as fh:
-            fh.write(b'original')
-        from core import pe_writer
-        staged, message = pe_writer.stage_pending(target, b'candidate', PermissionError('locked'))
-        assert staged is None and 'no .bak backup exists' in message
-        assert not os.path.exists(target + '.nexaresource-pending')
-        assert open(target, 'rb').read() == b'original'
-
-    # A locked-target simulation must not become an `ok: true` live patch.
-    # Windows' MoveFileEx scheduling is mocked, but the API status contract and
-    # the staged image's separation from the original target are exercised.
-    with tempfile.TemporaryDirectory(prefix='nexa-bridge-staging-') as temp:
+    # A locked target is refused. It is never queued for replacement at the
+    # next reboot because this backend cannot runtime-test the candidate.
+    with tempfile.TemporaryDirectory(prefix='nexa-bridge-locked-') as temp:
         exe = os.path.join(temp, 'HD-Player.exe')
         original_image, _link = make_pe_pool(exe)
         api = Api()
@@ -722,38 +755,36 @@ def main():
                             if f['path'] == 'UiSettingsWindow.qml')
         from core import pe_writer
         real_replace = pe_writer.replace_binary_atomic
-        real_stage = pe_writer.stage_pending
 
-        def simulate_locked_replace(_target, _image, backup_path=None):
-            backup = _target + '.bak'
+        def simulate_locked_replace(target, _image, backup_path=None):
+            backup = target + '.bak'
             if not os.path.exists(backup):
-                with open(_target, 'rb') as src, open(backup, 'wb') as dst:
+                with open(target, 'rb') as src, open(backup, 'wb') as dst:
                     dst.write(src.read())
             raise PermissionError('simulated BlueStacks image lock')
 
-        def simulate_scheduled_stage(target, candidate, _cause):
-            staged = target + '.nexaresource-pending'
-            with open(staged, 'wb') as fh:
-                fh.write(candidate)
-            return staged, ('file is locked by the running process — patched image staged '
-                            'and scheduled to be applied automatically on the next reboot; '
-                            'the target remains unchanged until reboot')
-
         pe_writer.replace_binary_atomic = simulate_locked_replace
-        pe_writer.stage_pending = simulate_scheduled_stage
         try:
             result = api.patch_resource(
-                0, source_index, 'Window { property bool stagedProof: true }\\n')
+                0, source_index, 'Window { property bool lockedProof: true }\\n')
         finally:
             pe_writer.replace_binary_atomic = real_replace
-            pe_writer.stage_pending = real_stage
-        assert not result['ok'] and result['stagedPath'].endswith('.nexaresource-pending'), result
-        assert result['scheduledForReboot'] and result['targetUnchangedUntilReboot'], result
+        assert not result['ok'] and result['restored'] and not result['written'], result
+        assert 'no reboot replacement was queued' in result['error'], result
+        assert not result.get('stagedPath') and not result.get('scheduledForReboot'), result
+        assert not os.path.exists(exe + '.nexaresource-pending')
         with open(exe, 'rb') as fh:
             assert fh.read() == original_image
         assert result['backup'] and open(result['backup'], 'rb').read() == original_image
-        with open(result['stagedPath'], 'rb') as fh:
-            assert qt_resources.read_file(fh.read(), api._pools[0]['files'][source_index]) is not None
+
+    # Rebuild must not reintroduce a whole-image strip after the targeted patch.
+    with open(os.path.join(ROOT, 'gui', 'web', 'app.js'), 'r', encoding='utf-8') as fh:
+        app_js = fh.read()
+    rebuild_start = app_js.index('async function rebuildAll()')
+    rebuild_end = app_js.index('function selectAllAction()', rebuild_start)
+    rebuild_source = app_js[rebuild_start:rebuild_end]
+    assert "rpc('strip_aot')" not in rebuild_source
+    assert 'stripAot(' not in rebuild_source
 
     # The registration scanner must resolve both the standard PE32 import RVA
     # and legacy VA-thunk form, then decode the four pushed qRegister arguments.
@@ -787,7 +818,7 @@ def main():
         assert {f['path'] for f in full[0]['files']} == {
             'UiSettingsWindow.qml', 'UiSettingsWindow.qmlc', 'PlrSidebar.qml'}
 
-    print('Qt write compatibility + QML runtime-cache + both relocation strategies + PE32/x64 registration PASS')
+    print('Qt writes + targeted QV4 invalidation + lock refusal + runtime-cache + relocation + PE32/x64 registration PASS')
 
 
 if __name__ == '__main__':

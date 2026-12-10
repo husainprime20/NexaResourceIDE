@@ -551,10 +551,11 @@ class Api:
 
     def _strip_aot_locked(self):
         """
-        Invalidate embedded QV4 bytecode units in the loaded binary.
+        Advanced destructive operation: invalidate every embedded QV4 unit.
 
-        Always writes a `.bak` next to the binary first (once per file). The
-        caller (UI) is expected to confirm with the user before invoking this.
+        This can break startup when a matching QML/JS source is absent. Always
+        writes a `.bak` next to the binary first (once per file). The caller
+        must show an explicit warning. Disk verification is not a launch test.
         Returns a JSON-serialisable report.
         """
         if not HAVE_CORE:
@@ -581,7 +582,9 @@ class Api:
 
         if invalidated <= 0:
             self._log('info', f'Strip AOT: no live QV4 units found in {os.path.basename(path)} — nothing to invalidate')
-            return {'ok': True, 'invalidated': 0, 'backup': None}
+            return {'ok': True, 'invalidated': 0, 'backup': None,
+                    'runtimeVerified': False,
+                    'verificationScope': 'no-change; emulator not launched'}
 
         from core import pe_writer
         try:
@@ -616,11 +619,13 @@ class Api:
         self._data = disk_bytes
         self._path = target_path
         after_hash = hashlib.sha256(disk_bytes).hexdigest()
-        self._log('ok', f'Strip AOT: invalidated {invalidated} QV4 unit(s) in {target_path} '
-                        f'(SHA-256 {before_hash[:12]} → {after_hash[:12]}, backup: {os.path.basename(backup)})')
-        self._log('info', 'Qt will recompile the QML from source on next launch — edits now take effect at runtime')
+        self._log('warn', f'Strip AOT: invalidated {invalidated} QV4 unit(s) in {target_path} '
+                         f'(SHA-256 {before_hash[:12]} → {after_hash[:12]}, backup: {os.path.basename(backup)}); '
+                         'startup/runtime was not tested and may fail if source QML/JS is absent')
         return {'ok': True, 'invalidated': int(invalidated), 'backup': backup,
                 'target': target_path, 'diskVerified': True,
+                'runtimeVerified': False,
+                'verificationScope': 'disk image bytes only; emulator not launched',
                 'beforeSha256': before_hash, 'afterSha256': after_hash}
 
     def patch_resource(self, pool_index, file_index, content):
@@ -632,11 +637,12 @@ class Api:
         Write `content` into the selected on-disk PE resource. Compressed
         records use the qCompress format the Qt runtime actually consumes;
         oversized data is relocated into mapped PE storage. For QML/JS, source
-        timestamps, embedded QV4 units and identified on-disk caches are
-        refreshed before the image is committed. The writer keeps the first
-        `.bak`, atomically replaces the selected path, then reads the exact
-        resource back from disk and verifies it before reporting success. If
-        the file is locked, it reports the staged/reboot path instead.
+        timestamps, matching embedded QV4 units and identified on-disk caches
+        are refreshed before commit. The writer keeps the first `.bak`, checks
+        the candidate PE/resource pool, atomically replaces the selected path,
+        then reopens and verifies the resource bytes. The emulator is not
+        launched or runtime-tested. A locked file is refused; no reboot
+        replacement is queued.
         """
         if not HAVE_CORE:
             return {'ok': False, 'error': 'core modules failed to import'}
@@ -687,7 +693,7 @@ class Api:
 
         from core import pe_writer
 
-        def fail_and_restore(reason, reported_path=None):
+        def fail_and_restore(reason):
             """Never leave an unverified candidate as the current target."""
             changed = False
             try:
@@ -713,36 +719,28 @@ class Api:
                 self._log('err', f'{message}: {target_path}')
                 return {'ok': False, 'error': message, 'target': target_path,
                         'written': changed, 'restored': True, 'backup':
-                        (target_path + '.bak') if os.path.exists(target_path + '.bak') else None,
-                        'staged': reported_path if reported_path and
-                        reported_path.endswith('.nexaresource-pending') else None}
+                        (target_path + '.bak') if os.path.exists(target_path + '.bak') else None}
             except Exception as restore_exc:
                 self._data = None
                 self._pools = []
                 message = (f'{reason}; could not restore/verify the pre-write image: {restore_exc}. '
                            f'Manual recovery may be required from {target_path}.bak')
                 self._log('err', message)
-                staged = (reported_path if reported_path and
-                          reported_path.endswith('.nexaresource-pending') else None)
                 return {'ok': False, 'error': message, 'target': target_path,
                         'written': changed, 'restored': False,
-                        'backup': target_path + '.bak', 'staged': staged}
+                        'backup': target_path + '.bak'}
 
         try:
             ok, msg, backup = pe_writer.patch_file(target_path, info, new_bytes)
         except Exception as exc:
             return fail_and_restore(f'Patch backend raised: {exc}')
         if not ok:
-            result = fail_and_restore(msg, backup)
+            result = fail_and_restore(msg)
             if result.get('restored'):
                 state = ('pre-write image restored' if result.get('written') else 'target unchanged')
                 result['error'] = f'{msg} — {state}'
             else:
                 result['error'] = msg + ' — restoration failed; see recovery details'
-            if result.get('staged'):
-                result['stagedPath'] = result['staged']
-                result['scheduledForReboot'] = 'scheduled to be applied automatically on the next reboot' in msg
-                result['targetUnchangedUntilReboot'] = bool(result['scheduledForReboot'])
             return result
 
         # Independently re-open and rescan the actual selected path. Relocation
@@ -784,9 +782,11 @@ class Api:
                 f'Independent on-disk verification failed for {target_path}: {exc}')
 
         name = info.get('name') or info.get('path') or 'resource'
-        self._log('ok', f'Patched {name} in {target_path} — disk SHA-256 {before_hash[:12]} → {after_hash[:12]} — {msg}')
+        self._log('warn', f'Disk-verified {name} in {target_path} — SHA-256 {before_hash[:12]} → {after_hash[:12]} — {msg}; emulator runtime was not tested')
         return {'ok': True, 'msg': msg, 'backup': backup,
                 'target': target_path, 'diskVerified': True,
+                'runtimeVerified': False,
+                'verificationScope': 'resource bytes and PE/resource structure on disk; emulator not launched',
                 'beforeSha256': before_hash, 'afterSha256': after_hash}
 
     def live_profile(self, discord_id=None, github=None, yt_handle=None, yt_key=None):

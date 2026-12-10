@@ -30,7 +30,6 @@ Windows hard rule: NEVER open the original target binary for writing. A running
 Every public operation verifies the result by reading the file back.
 """
 
-import hashlib
 import os
 import shutil
 import stat
@@ -154,66 +153,13 @@ def _fit_candidates(content):
     ]
 
 
-def schedule_replace_on_reboot(target, source):
-    """
-    Register source -> target for replacement at the next boot via
-    MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING).
-    Works even while `target` is locked by a running process — Windows
-    applies it at session start before the file is needed. Needs admin
-    rights (writes PendingFileRenameOperations).
-    """
-    if os.name != "nt":
-        return False
-    try:
-        import ctypes
-        MOVEFILE_REPLACE_EXISTING = 0x1
-        MOVEFILE_DELAY_UNTIL_REBOOT = 0x4
-        MOVEFILE_WRITE_THROUGH = 0x8
-        return bool(ctypes.windll.kernel32.MoveFileExW(
-            str(source), str(target),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_WRITE_THROUGH))
-    except Exception:
-        return False
-
-
-def stage_pending(target, image, cause):
-    """
-    Last-resort path when `target` cannot be replaced now (e.g. the running
-    executable holds it): write the patched image next to the target and ask
-    Windows to apply it on next reboot. Returns (staged_path_or_None, message).
-    """
-    staged = target + '.nexaresource-pending'
-    if not os.path.isfile(target + '.bak'):
-        return None, (f"staging refused: no .bak backup exists for {os.path.basename(target)}; "
-                      f"the target remains untouched")
-    tmp = staged + f'.{os.getpid()}.tmp'
-    try:
-        with open(tmp, 'wb') as fh:
-            fh.write(image)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, staged)
-        expected = hashlib.sha256(image).digest()
-        actual = hashlib.sha256()
-        with open(staged, 'rb') as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b''):
-                actual.update(chunk)
-        if actual.digest() != expected:
-            raise OSError('staged copy SHA-256 verification failed')
-    except OSError as e2:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        return None, (f"file is locked and the staged copy could not be written and verified ({e2}). "
-                      f"Original untouched.")
-    if schedule_replace_on_reboot(target, staged):
-        return staged, (f"file is locked by the running process — patched image staged as "
-                        f"{os.path.basename(staged)} and scheduled to be applied automatically "
-                        f"on the next reboot; the target remains unchanged until reboot")
-    return staged, (f"file is locked by the running process — the target remains unchanged. "
-                    f"Close BlueStacks/HD-Player.exe or run the IDE as administrator, then "
-                    f"Rebuild. The patched image is kept at {os.path.basename(staged)}")
+def locked_target_error(target, cause):
+    """Explain a refused write without staging an unvalidated replacement."""
+    name = os.path.basename(target) or target
+    detail = f" ({cause})" if cause else ""
+    return (f"patch not applied to {name}{detail}; the selected executable remains unchanged. "
+            f"Close the target application (for BlueStacks, every HD-Player/BlueStacks process) and retry; "
+            f"no reboot replacement was queued")
 
 
 def patch_entry(data, file_info, new_content):
@@ -269,8 +215,9 @@ def patch_file(path, file_info, new_content):
     """
     Patch a resource inside an on-disk binary (never opens the original for
     writing — uses replace_binary_atomic). Returns (ok, msg, backup_path).
-    Verifies the patched file by reading the entry back; restores the .bak
-    if verification fails.
+    Independently re-parses the candidate PE/resource pool and checks every
+    unrelated resource before commit, then reads the edited entry back from
+    disk. This is not an emulator launch test.
 
     If the Qt-compatible qCompress payload cannot fit the slot, the edit is
     relocated into a mapped PE section via core.pe_relocate instead of being
@@ -278,7 +225,8 @@ def patch_file(path, file_info, new_content):
     before the atomic replace, so Qt—not just this editor—loads the source.
     """
     with open(path, "rb") as fh:
-        data = bytearray(fh.read())
+        original_image = fh.read()
+    data = bytearray(original_image)
 
     flags = file_info.get('flags')
     entry = file_info.get('entry_offset', 0)
@@ -316,11 +264,23 @@ def patch_file(path, file_info, new_content):
         if fh.read() == bytes(data):
             return True, "unchanged — content identical to what is already patched in", None
 
+    # Refuse to commit unless an independent PE/resource-tree parse confirms
+    # the edited record, all aliases, matching cache invalidations, and every
+    # unrelated resource. This is structural/disk validation, not an emulator
+    # launch test.
+    try:
+        from core.pe_relocate import _verify_whole_pool
+        _verify_whole_pool(
+            bytes(data), original_image, file_info,
+            file_info.get('pool_data_rva'), bytes(new_content),
+            runtime.get('changed_resources', ()), original_file_info=file_info)
+    except Exception as exc:
+        return False, f"candidate failed independent PE/resource validation; target unchanged: {exc}", None
+
     try:
         backup = replace_binary_atomic(path, bytes(data))
     except OSError as exc:
-        staged, msg2 = stage_pending(path, bytes(data), exc)
-        return False, msg2, staged
+        return False, locked_target_error(path, exc), None
 
     # verify: read the entry back and compare round-trip
     from core.qt_resources import read_file
