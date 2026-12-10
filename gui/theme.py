@@ -454,6 +454,11 @@ QLabel#status_pill_busy {
     border: 1px solid rgba(251,191,36,0.30); border-radius: 9px;
     padding: 2px 9px; font-size: ${SIZE_MICRO}px; font-weight: 700;
 }
+QLabel#status_pill_error {
+    color: $ERROR; background: rgba(248,113,113,0.10);
+    border: 1px solid rgba(248,113,113,0.30); border-radius: 9px;
+    padding: 2px 9px; font-size: ${SIZE_MICRO}px; font-weight: 700;
+}
 QLabel#status_text { color: $TEXT3; font-size: ${SIZE_SMALL}px; }
 QLabel#status_sep { color: $BORDER; padding: 0 2px; }
 

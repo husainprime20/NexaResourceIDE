@@ -37,7 +37,7 @@ IMAGE_MIME = {
     '.webp': 'image/webp', '.bmp': 'image/bmp', '.ico': 'image/x-icon',
 }
 TEXT_EXTS = {
-    '.qml', '.js', '.json', '.txt', '.md', '.xml', '.qrc', '.html', '.htm', '.css',
+    '.qml', '.js', '.mjs', '.es6', '.json', '.txt', '.md', '.xml', '.qrc', '.html', '.htm', '.css',
     '.svg', '.ini', '.cfg', '.conf', '.ui', '.qss', '.cpp', '.h', '.hpp', '.c', '.ts',
     '.yaml', '.yml', '.csv', '.log', '.frag', '.vert', '.glsl',
 }

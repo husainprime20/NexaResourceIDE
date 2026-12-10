@@ -282,6 +282,7 @@ canvas{display:block}
 #stMsg{overflow:hidden;text-overflow:ellipsis}
 .st-pill{font-family:var(--mono);font-size:8px;letter-spacing:.22em;font-weight:800;color:#0b0b0d;background:#e9e9ec;border-radius:5px;padding:3px 9px}
 .st-pill.busy{background:var(--warn);animation:pulse 1s infinite}
+.st-pill.error{background:var(--err);color:#140507}
 .st-pill.ok{background:var(--ok)}
 
 /* ── Command palette ─────────────────────────────────────────── */
@@ -425,6 +426,7 @@ body[data-theme="midnight"]{
 .tool-pill{display:flex;align-items:center;gap:8px;height:30px;padding:0 14px;border-radius:9px;border:1px solid var(--line-soft);background:var(--glass-2);color:var(--ink);font-size:11.5px;font-weight:600;letter-spacing:.05em;transition:background .15s,transform .15s,box-shadow .15s}
 .tool-pill svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .tool-pill:hover{background:var(--glass-3);transform:translateY(-1px);box-shadow:0 6px 16px rgba(0,0,0,.35)}
+.tool-pill:disabled{opacity:.62;cursor:wait;transform:none;box-shadow:none}
 .tool-pill.accent{background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(255,255,255,.08));border-color:rgba(255,255,255,.22);color:#fff}
 .tool-pill.accent:hover{box-shadow:0 6px 18px rgba(255,255,255,.12)}
 .tool-spacer{flex:1}

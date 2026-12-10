@@ -15,6 +15,7 @@ const S = {
   kindFilter: 'all',
   scanRunning: false,
   extracting: false,
+  patching: false,
   recent: [],
 };
 const $ = (s, r) => (r || document).querySelector(s);
@@ -574,6 +575,7 @@ function parseTabId(id) {
   return m ? { poolIdx: +m[1], fileIdx: +m[2] } : null;
 }
 async function patchSelected() {
+  if (S.patching) return toast('A patch is already running…');
   const t = S.tabs.find(x => x.id === S.activeTab);
   const ref = t && parseTabId(t.id);
   if (!t || !ref || (t.kind !== 'qml' && t.kind !== 'text')) {
@@ -585,25 +587,73 @@ async function patchSelected() {
   const ok = await confirmDialog({
     title: 'Patch into binary', ok: 'Patch',
     body: `Write ${t.title} into the selected executable at its exact path: ${target}. Qt-compatible compression and QML runtime-cache invalidation are verified before success; restart BlueStacks to load the edit.`,
-    note: t.dirty ? 'A .bak is kept · this does not alter a running process in memory · if locked, the target stays unchanged until reboot' : 'Tab looks unmodified — the write will be a harmless no-op',
+    note: t.dirty ? 'A .bak is kept · this does not alter a running process in memory · if locked, the target stays unchanged until reboot' : 'Tab looks unmodified — the engine will verify the existing content and preserve the backup',
   });
   if (!ok) return;
+
+  S.patching = true;
+  const button = $('#toolPatch');
+  button.disabled = true;
+  $('#toolStatus').textContent = 'PATCHING…';
+  $('#stPill').textContent = 'PATCHING';
+  $('#stPill').className = 'st-pill busy';
+  const progress = `Patching ${t.title} — rescanning, writing, and verifying ${target}…`;
+  $('#stMsg').textContent = progress;
+  $('#sideFoot').textContent = progress;
+  toast(`Patching ${t.title}…`);
+  logLine('info', `Patch started: ${t.title} → ${target}`);
+
   try {
     const r = await rpc('patch_resource', ref.poolIdx, ref.fileIdx, content);
     if (r && r.ok) {
       t.cache = t.cache || {}; t.cache.text = content; t.dirty = false; renderTabs();
-      toast(r.diskVerified ? 'Disk verified · restart BlueStacks to load ✓' : 'Patched ✓');
-      logLine('ok', `Patched ${t.title} in ${r.target || file} — ${r.msg}${r.afterSha256 ? ' · SHA-256 ' + r.afterSha256 : ''}${r.backup ? ' · backup: ' + r.backup : ''}`);
-    } else if (r && r.stagedPath) {
+      const detail = `Patched ${t.title} — ${r.msg || 'write completed'}${r.backup ? ' · backup: ' + r.backup : ''}`;
+      const status = r.diskVerified
+        ? `Disk verified · restart BlueStacks to load · ${t.title}`
+        : `Patch completed · restart BlueStacks to load · ${t.title}`;
+      $('#toolStatus').textContent = r.diskVerified ? 'VERIFIED' : 'PATCHED';
+      $('#stPill').textContent = r.diskVerified ? 'VERIFIED' : 'PATCHED';
+      $('#stPill').className = 'st-pill ok';
+      $('#stMsg').textContent = status;
+      $('#sideFoot').textContent = status;
+      toast(r.diskVerified ? `Patch verified: ${t.title} ✓` : `Patched ${t.title} ✓`);
+      logLine('ok', `${detail} — target: ${r.target || target}${r.afterSha256 ? ' · SHA-256 ' + r.afterSha256 : ''}`);
+      startScan(r.target || target);
+    } else if (r && (r.stagedPath || r.staged)) {
+      const staged = r.stagedPath || r.staged;
       const msg = r.scheduledForReboot
         ? `Staged for next reboot — ${t.title}; the selected executable remains unchanged until reboot`
         : `Target unchanged — staged copy saved for ${t.title}; close BlueStacks and retry the patch`;
+      $('#toolStatus').textContent = 'STAGED';
+      $('#stPill').textContent = 'STAGED';
+      $('#stPill').className = 'st-pill busy';
+      $('#stMsg').textContent = msg;
+      $('#sideFoot').textContent = msg;
       toast(r.scheduledForReboot ? 'Staged · applies after reboot' : 'Target unchanged · close BlueStacks');
-      logLine('warn', `${msg}: ${r.stagedPath} · ${r.error || ''}`);
+      logLine('warn', `${msg}: ${staged} · ${r.error || ''}`);
     } else {
-      toast('Patch refused'); logLine('err', 'Patch refused: ' + ((r && r.error) || 'unknown error'));
+      const error = (r && r.error) || 'The backend returned no patch result.';
+      $('#toolStatus').textContent = 'PATCH FAILED';
+      $('#stPill').textContent = 'PATCH FAILED';
+      $('#stPill').className = 'st-pill error';
+      $('#stMsg').textContent = error;
+      $('#sideFoot').textContent = error;
+      toast('Patch failed — see Output');
+      logLine('err', `Patch refused for ${t.title}: ${error}`);
     }
-  } catch (e) { toast(e.message); }
+  } catch (e) {
+    const error = e && e.message ? e.message : String(e || 'unknown error');
+    $('#toolStatus').textContent = 'PATCH FAILED';
+    $('#stPill').textContent = 'PATCH FAILED';
+    $('#stPill').className = 'st-pill error';
+    $('#stMsg').textContent = error;
+    $('#sideFoot').textContent = error;
+    toast('Patch failed — see Output');
+    logLine('err', `Patch request failed for ${t.title}: ${error}`);
+  } finally {
+    S.patching = false;
+    button.disabled = false;
+  }
 }
 async function rebuildAll() {
   if (S.rebuilding) return toast('Rebuild already running…');

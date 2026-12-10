@@ -67,6 +67,12 @@ COLOR_WARNING = ui.WARNING
 COLOR_ERROR = ui.ERROR
 COLOR_INFO = ui.INFO
 
+EDITABLE_TEXT_EXTS = frozenset({
+    '.qml', '.js', '.mjs', '.es6', '.json', '.txt', '.md', '.xml', '.qrc', '.html', '.htm',
+    '.css', '.qss', '.ini', '.cfg', '.conf', '.ui', '.cpp', '.h', '.hpp', '.c',
+    '.ts', '.yaml', '.yml', '.csv', '.log', '.frag', '.vert', '.glsl',
+})
+
 FONT_INTERFACE = ui.FONT_UI
 FONT_HEADINGS = ui.FONT_DISPLAY
 FONT_CODE = ui.FONT_MONO
@@ -90,14 +96,31 @@ class ScanWorker(QRunnable):
     def run(self):
         try:
             self.signals.progress.emit(10, "Opening binary...")
-            import pefile
-            pe = pefile.PE(self.file_path)
-
-            self.signals.progress.emit(30, "Reading binary data...")
             with open(self.file_path, "rb") as f:
                 data = f.read()
 
-            self.signals.progress.emit(50, "Scanning for Qt resource pools...")
+            # Parse the in-memory image rather than keeping a file-backed PE
+            # mmap alive. Windows can otherwise refuse the later atomic write.
+            pe = pefile.PE(data=data, fast_load=True)
+            try:
+                pe_info = {
+                    'machine': int(pe.FILE_HEADER.Machine),
+                    'section_count': int(pe.FILE_HEADER.NumberOfSections),
+                    'timestamp': int(pe.FILE_HEADER.TimeDateStamp),
+                    'sections': [
+                        {
+                            'name': s.Name.decode('latin-1', errors='replace').rstrip(chr(0)),
+                            'va': int(s.VirtualAddress),
+                            'raw_size': int(s.SizeOfRawData),
+                        }
+                        for s in pe.sections
+                    ],
+                }
+            finally:
+                pe.close()
+
+            self.signals.progress.emit(40, "Reading binary data...")
+            self.signals.progress.emit(55, "Scanning for Qt resource pools...")
             pools = scan_resources(self.file_path)
 
             self.signals.progress.emit(80, "Processing pool metadata...")
@@ -108,13 +131,42 @@ class ScanWorker(QRunnable):
 
             self.signals.progress.emit(100, "Scan complete")
             self.signals.finished.emit({
-                'pe': pe,
+                'pe_info': pe_info,
                 'data': data,
                 'pools': pools,
                 'file_path': self.file_path
             })
-        except Exception as e:
+        except Exception:
             self.signals.error.emit(traceback.format_exc())
+
+
+class PatchWorker(QRunnable):
+    """Run the shared verified patch engine without blocking the Qt UI."""
+    def __init__(self, file_path, data, pools, pool_index, file_index, content):
+        super().__init__()
+        self.file_path = file_path
+        self.data = data
+        self.pools = pools
+        self.pool_index = pool_index
+        self.file_index = file_index
+        self.content = content
+        self.signals = WorkerSignals()
+
+    def run(self):
+        try:
+            self.signals.progress.emit(15, "Fresh-scanning the selected executable…")
+            from gui.webapi import Api
+            api = Api()
+            api._path = self.file_path
+            api._data = self.data
+            api._pools = self.pools
+            self.signals.progress.emit(45, "Writing, backing up, and verifying the resource…")
+            result = api.patch_resource(self.pool_index, self.file_index, self.content)
+            self.signals.progress.emit(100, "Patch operation finished")
+            self.signals.finished.emit(result)
+        except Exception:
+            self.signals.error.emit(traceback.format_exc())
+
 
 class ReadWorker(QRunnable):
     """Worker for reading resource data in background"""
@@ -794,11 +846,14 @@ class NexaResourceIDE(QMainWindow):
 
         # State
         self.file_path = None
-        self.pe = None
+        self.pe_info = None
         self.data = None
         self.pools = []
         self.selected_file = None
         self.is_loading = False
+        self.patch_running = False
+        self.patch_actions = []
+        self._active_patch_worker = None
         self.worker_pool = QThreadPool()
 
         # Settings
@@ -1583,6 +1638,8 @@ class NexaResourceIDE(QMainWindow):
             btn.setToolTip(tip)
             btn.clicked.connect(slot)
             toolbar.addWidget(btn)
+            if label == "Patch":
+                self.patch_actions.append(btn)
 
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -1687,8 +1744,10 @@ class NexaResourceIDE(QMainWindow):
 
         patch_menu = menubar.addMenu("&Patch")
         patch_action = QAction("Apply Resource Patch", self)
+        patch_action.setShortcut("F7")
         patch_action.triggered.connect(self.apply_patch)
         patch_menu.addAction(patch_action)
+        self.patch_actions.append(patch_action)
 
         window_menu = menubar.addMenu("&Window")
         tile_horiz_act = QAction("Tile Horizontally", self)
@@ -2029,9 +2088,10 @@ class NexaResourceIDE(QMainWindow):
         editor_tab = QWidget()
         layout = QVBoxLayout(editor_tab)
         layout.setContentsMargins(0, 0, 0, 0)
+        language = os.path.splitext(f.get('path') or f.get('name', ''))[1].lstrip('.').upper() or 'TEXT'
 
-        # Toolbar for QML editor
-        toolbar = QToolBar("QML Editor")
+        # Toolbar for editable text resources
+        toolbar = QToolBar(f"{language} Editor")
         toolbar.setStyleSheet(f"background: {COLOR_BG_SECONDARY}; border-bottom: 1px solid {COLOR_BORDER};")
 
         save_act = QAction("Save", self)
@@ -2070,26 +2130,33 @@ class NexaResourceIDE(QMainWindow):
         layout.addWidget(qml_editor)
 
         # Status bar for editor
-        qml_status = QLabel("Ln 1, Col 1 | UTF-8 | QML")
+        qml_status = QLabel(f"Ln 1, Col 1 | UTF-8 | {language}")
         qml_status.setStyleSheet(f"color: {COLOR_TEXT_SECONDARY}; padding: 2px 8px; font-size: 10px;")
         qml_status.setFixedHeight(22)
         layout.addWidget(qml_status)
 
-        # Store file info on the tab
+        # Store the resource identity on the tab so Patch always targets the
+        # editor that is visible, not whichever resource was last selected.
         editor_tab.setProperty("file_info", f)
+        editor_tab.setProperty("target_path", os.path.abspath(self.file_path) if self.file_path else '')
+        editor_tab.setProperty("language", language)
+        resource_ref = self._find_resource_ref(f)
+        editor_tab.setProperty("pool_index", resource_ref[0] if resource_ref else -1)
+        editor_tab.setProperty("file_index", resource_ref[1] if resource_ref else -1)
         editor_tab.setProperty("qml_editor", qml_editor)
         editor_tab.setProperty("qml_status", qml_status)
         editor_tab.setProperty("highlighter", highlighter)
 
         qml_editor.setPlainText(text)
+        qml_editor.document().setModified(False)
         qml_editor.cursorPositionChanged.connect(lambda: self.update_qml_status(editor_tab))
 
         tab_name = f"📄 {f.get('name', 'untitled.qml')}"
         self.add_workspace_tab(editor_tab, tab_name)
         self.workspace_tabs.setCurrentWidget(editor_tab)
-        self.breadcrumb_label.setText(f"Resources / QML / {f.get('name', '')}")
+        self.breadcrumb_label.setText(f"Resources / {language} / {f.get('name', '')}")
         self.breadcrumb_icon.setText("📄")
-        self.log(f"Opened QML: {f.get('name')}")
+        self.log(f"Opened {language}: {f.get('name')}")
 
     def init_qml_editor_widget(self):
         self.qml_editor_tab = QWidget()
@@ -2230,6 +2297,12 @@ class NexaResourceIDE(QMainWindow):
 
     def start_scan(self, file_path):
         """Start background scan with loading UI"""
+        if self.patch_running:
+            QMessageBox.information(self, "Patch in progress", "Wait for the verified patch to finish before opening another binary.")
+            return
+        if self.is_loading:
+            QMessageBox.information(self, "Scan in progress", "Wait for the current binary scan to finish first.")
+            return
         self.is_loading = True
         self.sidebar_status.setStatus("loading")
         self.status_bar.showMessage("Scanning binary...")
@@ -2260,10 +2333,12 @@ class NexaResourceIDE(QMainWindow):
         self.is_loading = False
         self.sidebar_status.setStatus("success")
 
-        self.pe = result['pe']
+        self.pe_info = result['pe_info']
         self.data = result['data']
         self.pools = result['pools']
         self.file_path = result['file_path']
+        self.selected_file = None
+        self._refresh_open_editor_refs()
 
         self.status_bar.showMessage(f"Loaded: {os.path.basename(self.file_path)}")
         self.status_msg.setText(f"Loaded {os.path.basename(self.file_path)} — {len(self.pools)} pool(s)")
@@ -2294,6 +2369,59 @@ class NexaResourceIDE(QMainWindow):
             self.sidebar_stack.setCurrentIndex(0)
 
         self.sidebar_status.setStatus("idle")
+
+    def _find_resource_ref(self, file_info):
+        """Resolve an editor's saved resource identity against the current scan."""
+        if not isinstance(file_info, dict):
+            return None
+        wanted_path = str(file_info.get('path') or file_info.get('name') or '')
+        wanted_path = wanted_path.replace(chr(92), '/').casefold()
+        wanted_node = file_info.get('node_index')
+        wanted_version = file_info.get('version')
+        wanted_data_rva = file_info.get('pool_data_rva')
+        matches = []
+        strong = []
+        for pool_index, pool in enumerate(self.pools):
+            signature_matches = (
+                wanted_version is not None and wanted_data_rva is not None
+                and int(pool.get('version', -1)) == int(wanted_version)
+                and int(pool.get('data_rva', -1)) == int(wanted_data_rva))
+            for file_index, candidate in enumerate(pool.get('files', [])):
+                if candidate is file_info:
+                    return pool_index, file_index
+                candidate_path = str(candidate.get('path') or candidate.get('name') or '')
+                if candidate_path.replace(chr(92), '/').casefold() != wanted_path:
+                    continue
+                matches.append((pool_index, file_index))
+                if (signature_matches and
+                        (wanted_node is None or candidate.get('node_index') == wanted_node)):
+                    strong.append((pool_index, file_index))
+        if len(strong) == 1:
+            return strong[0]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    def _refresh_open_editor_refs(self):
+        """Update open editor tabs after a scan or a successful relocation."""
+        for index in range(self.workspace_tabs.count()):
+            widget = self.workspace_tabs.widget(index)
+            file_info = widget.property('file_info') if widget else None
+            if not isinstance(file_info, dict):
+                continue
+            bound_path = widget.property('target_path')
+            if (bound_path and self.file_path
+                    and os.path.normcase(os.path.abspath(str(bound_path))) !=
+                    os.path.normcase(os.path.abspath(self.file_path))):
+                continue
+            ref = self._find_resource_ref(file_info)
+            if ref is None:
+                continue
+            pool_index, file_index = ref
+            latest = self.pools[pool_index]['files'][file_index]
+            widget.setProperty('file_info', latest)
+            widget.setProperty('pool_index', pool_index)
+            widget.setProperty('file_index', file_index)
 
     def on_scan_error(self, error_msg):
         self.progress_dialog.close()
@@ -2356,20 +2484,21 @@ class NexaResourceIDE(QMainWindow):
         self._update_stats()
 
     def update_pe_info(self):
-        # Update PE info in inspector if available
-        if not self.pe:
+        # Display detached metadata; no file-backed PE mmap survives the scan.
+        if not self.pe_info:
             return
         info_lines = [
             f"File: {self.file_path}",
-            f"Machine: {hex(self.pe.FILE_HEADER.Machine)}",
-            f"Sections: {self.pe.FILE_HEADER.NumberOfSections}",
-            f"Timestamp: {self.pe.FILE_HEADER.TimeDateStamp}",
+            f"Machine: {hex(self.pe_info['machine'])}",
+            f"Sections: {self.pe_info['section_count']}",
+            f"Timestamp: {self.pe_info['timestamp']}",
             "",
             "=== Sections ==="
         ]
-        for s in self.pe.sections:
-            name = s.Name.decode().strip('\x00')
-            info_lines.append(f"{name:8} VA: {hex(s.VirtualAddress):10} Raw: {hex(s.SizeOfRawData)}")
+        for section in self.pe_info['sections']:
+            name = section['name']
+            info_lines.append(
+                f"{name:8} VA: {hex(section['va']):10} Raw: {hex(section['raw_size'])}")
         self.output_log.append("\n".join(info_lines))
 
     def on_pool_selected(self, row):
@@ -2601,12 +2730,14 @@ class NexaResourceIDE(QMainWindow):
         if not self.data:
             return
         raw_data = read_file(self.data, f)
-        if not raw_data:
+        if raw_data is None:
             self.log(f"Failed to read resource: {f.get('name')}")
             return
 
-        # QML files
-        if name.endswith('.qml') or path.endswith('.qml'):
+        # QML, JavaScript, and plain-text resources share the editor and the
+        # same verified patch engine. Binary assets keep their dedicated views.
+        ext = os.path.splitext(path or name)[1].lower()
+        if ext in EDITABLE_TEXT_EXTS:
             self.open_qml_in_editor(f, raw_data)
         # Image files
         elif any(name.endswith(ext) for ext in ('.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp')) or \
@@ -2738,7 +2869,8 @@ class NexaResourceIDE(QMainWindow):
         if not qml_editor or not file_info:
             return
 
-        path, _ = QFileDialog.getSaveFileName(self, "Save QML", file_info.get('name', 'file.qml'), "QML Files (*.qml)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Resource Copy", file_info.get('name', 'resource.txt'), "All Files (*.*)")
         if path:
             with open(path, 'w', encoding='utf-8') as out:
                 out.write(qml_editor.toPlainText())
@@ -2798,7 +2930,8 @@ class NexaResourceIDE(QMainWindow):
             cursor = qml_editor.textCursor()
             line = cursor.blockNumber() + 1
             col = cursor.columnNumber() + 1
-            qml_status.setText(f"Ln {line}, Col {col} | UTF-8 | QML")
+            language = editor_tab.property('language') or 'TEXT'
+            qml_status.setText(f"Ln {line}, Col {col} | UTF-8 | {language}")
 
     def save_image(self):
         """Save image to disk"""
@@ -2856,10 +2989,165 @@ class NexaResourceIDE(QMainWindow):
             self.workspace_tabs.setCurrentWidget(self.inspector_tab)
 
     def apply_patch(self):
-        if not self.selected_file:
-            QMessageBox.warning(self, "No Selection", "Select a resource to patch.")
+        """Patch the active text editor through the shared verified core engine."""
+        if self.patch_running:
+            QMessageBox.information(self, "Patch in progress", "The current patch is still running.")
             return
-        QMessageBox.information(self, "Patch", "Patching functionality ready for implementation.")
+        if self.is_loading:
+            QMessageBox.information(self, "Scan in progress", "Wait for the current binary scan to finish first.")
+            return
+        if not self.file_path or self.data is None:
+            QMessageBox.warning(self, "No Binary", "Open and scan a Qt executable before patching.")
+            return
+
+        editor_tab = self.workspace_tabs.currentWidget()
+        file_info = editor_tab.property('file_info') if editor_tab else None
+        editor = editor_tab.property('qml_editor') if editor_tab else None
+        if not isinstance(file_info, dict) or editor is None:
+            QMessageBox.warning(
+                self, "No Editable Resource",
+                "Open a QML, JavaScript, or text resource in its editor tab, edit it, then choose Patch.")
+            self.log("Patch requested with no editable resource tab active; target unchanged.")
+            return
+        bound_path = editor_tab.property('target_path')
+        if (bound_path and os.path.normcase(os.path.abspath(str(bound_path))) !=
+                os.path.normcase(os.path.abspath(self.file_path))):
+            QMessageBox.warning(
+                self, "Editor Belongs to Another Binary",
+                "The active editor tab was opened from a different executable. "
+                "Reopen the resource from the currently selected binary before patching.")
+            self.log(f"Patch refused: editor target {bound_path} differs from selected binary {self.file_path}.")
+            return
+
+        ref = self._find_resource_ref(file_info)
+        if ref is None:
+            QMessageBox.critical(
+                self, "Resource No Longer Available",
+                "This editor tab no longer maps unambiguously to a resource in the selected executable. "
+                "Rescan the binary and reopen the resource before patching.")
+            self.log("Patch refused: active editor resource could not be resolved in the current scan.")
+            return
+        pool_index, file_index = ref
+
+        content = editor.toPlainText()
+        try:
+            original = read_file(self.data, file_info)
+            if original is None:
+                raise ValueError("resource bytes could not be read from the scanned image")
+            try:
+                original_text = original.decode('utf-8')
+            except UnicodeDecodeError:
+                try:
+                    original_text = original.decode('utf-16')
+                except UnicodeDecodeError:
+                    original_text = original.decode('latin-1')
+        except Exception as exc:
+            QMessageBox.critical(self, "Patch Refused", f"Cannot compare the current resource:\n{exc}")
+            self.log(f"Patch refused: cannot read active editor resource: {exc}")
+            return
+
+        if content == original_text:
+            QMessageBox.information(
+                self, "No Changes", "The editor matches the embedded resource. No patch was written; the target is unchanged.")
+            self.log(f"No patch needed for {file_info.get('path') or file_info.get('name')} — content is unchanged.")
+            return
+
+        name = file_info.get('path') or file_info.get('name') or 'resource'
+        answer = QMessageBox.question(
+            self, "Confirm Resource Patch",
+            f"Write {name} into the selected executable?\n\n"
+            f"Target: {self.file_path}\n\n"
+            "The engine will re-scan this exact file, preserve the first .bak backup, "
+            "write a Qt-compatible payload, and verify the bytes from disk. Restart the target app to load the edit.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            self.log(f"Patch cancelled for {name}; target unchanged.")
+            return
+
+        self.patch_running = True
+        for action in self.patch_actions:
+            action.setEnabled(False)
+        self.sidebar_status.setStatus("loading")
+        self.status_pill.setText("◌  PATCHING")
+        self.status_pill.setObjectName("status_pill_busy")
+        self.status_bar.showMessage(f"Patching {name}…")
+        self.status_msg.setText(f"Patching {name} — scanning, writing backup, and verifying…")
+        self.log(f"Patch started: {name} → {self.file_path}")
+
+        worker = PatchWorker(self.file_path, self.data, self.pools,
+                             pool_index, file_index, content)
+        worker.signals.progress.connect(self.on_patch_progress)
+        worker.signals.finished.connect(self.on_patch_finished)
+        worker.signals.error.connect(self.on_patch_error)
+        self._active_patch_worker = worker
+        self.worker_pool.start(worker)
+
+    def _finish_patch_ui(self):
+        self.patch_running = False
+        self._active_patch_worker = None
+        for action in self.patch_actions:
+            action.setEnabled(True)
+        self.sidebar_status.setStatus("idle")
+
+    def on_patch_progress(self, value, message):
+        self.status_bar.showMessage(f"Patch {value}% — {message}")
+        self.status_msg.setText(message)
+
+    def on_patch_finished(self, result):
+        self._finish_patch_ui()
+        if not isinstance(result, dict):
+            self.on_patch_error("Patch engine returned no result.")
+            return
+
+        target = result.get('target') or self.file_path or 'selected binary'
+        if result.get('ok'):
+            message = result.get('msg') or 'Resource written and independently verified from disk.'
+            backup = result.get('backup')
+            details = f"{message}\n\nTarget: {target}"
+            if backup:
+                details += f"\nBackup: {backup}"
+            details += "\n\nRestart the target application to load the patched resource."
+            self.status_pill.setText("●  PATCHED")
+            self.status_pill.setObjectName("status_pill")
+            self.status_bar.showMessage("Patch verified from disk")
+            self.status_msg.setText(f"Patch verified: {os.path.basename(target)} — restart target app to load")
+            self.log(f"PATCH VERIFIED: {message} — target: {target} — backup: {backup or 'existing/unchanged'}")
+            QMessageBox.information(self, "Patch Verified", details)
+            self.start_scan(target)
+            return
+
+        staged = result.get('stagedPath') or result.get('staged')
+        if staged:
+            message = result.get('error') or 'The target was not changed; a staged copy was saved.'
+            scheduled = bool(result.get('scheduledForReboot'))
+            details = (f"{message}\n\nStaged copy: {staged}\n"
+                       f"Target unchanged: yes\n"
+                       + ("It is scheduled to apply on reboot." if scheduled
+                          else "Close the target application and retry the patch."))
+            self.status_pill.setText("◌  STAGED")
+            self.status_pill.setObjectName("status_pill_busy")
+            self.status_bar.showMessage("Target unchanged — patch staged")
+            self.status_msg.setText(f"Target unchanged; staged patch: {staged}")
+            self.log(f"PATCH STAGED: {message} — {staged}")
+            QMessageBox.warning(self, "Patch Staged — Target Unchanged", details)
+            return
+
+        error = result.get('error') or 'Patch failed; the target was not reported as changed.'
+        self.status_pill.setText("●  PATCH FAILED")
+        self.status_pill.setObjectName("status_pill_error")
+        self.status_bar.showMessage("Patch failed — see Output")
+        self.status_msg.setText(f"Patch failed: {error}")
+        self.log(f"PATCH FAILED: {error}")
+        QMessageBox.critical(self, "Patch Failed", f"{error}\n\nTarget: {target}")
+
+    def on_patch_error(self, error_message):
+        self._finish_patch_ui()
+        self.status_pill.setText("●  PATCH FAILED")
+        self.status_pill.setObjectName("status_pill_error")
+        self.status_bar.showMessage("Patch worker failed — see Output")
+        self.status_msg.setText("Patch worker failed; details are in Output")
+        self.log(f"PATCH WORKER ERROR: {error_message}")
+        QMessageBox.critical(self, "Patch Engine Error", str(error_message))
 
     def extract_all(self):
         if not self.file_path or not self.pools:
@@ -2871,7 +3159,8 @@ class NexaResourceIDE(QMainWindow):
             for i, pool in enumerate(self.pools):
                 pool_dir = os.path.join(out_dir, f"pool_{i+1}")
                 os.makedirs(pool_dir, exist_ok=True)
-                count = extract_pool_resources(self.data, pool, pool_dir)
+                extracted = extract_pool_resources(self.file_path, pool, pool_dir)
+                count = len(extracted)
                 total += count
                 self.log(f"Pool {i+1}: extracted {count} files")
             QMessageBox.information(self, "Success", f"Extracted {total} files to {out_dir}")
@@ -3087,7 +3376,8 @@ class NexaResourceIDE(QMainWindow):
         elif widget and widget.property("file_info") is not None:
             # Per-file QML editor tab
             f = widget.property("file_info")
-            self.breadcrumb_label.setText(f"Resources / QML / {f.get('name', '')}")
+            language = widget.property('language') or 'TEXT'
+            self.breadcrumb_label.setText(f"Resources / {language} / {f.get('name', '')}")
             self.breadcrumb_icon.setText("▤")
         elif widget == self.image_viewer_tab:
             self.breadcrumb_label.setText("Image Viewer")

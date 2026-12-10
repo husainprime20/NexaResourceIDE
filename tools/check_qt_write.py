@@ -441,6 +441,18 @@ def main():
     assert large_result['kind'] == 'text'
     assert large_result['text'].encode('ascii') == long_qml
 
+    # The explorer advertises .mjs/.es6 as JavaScript; opening those resources
+    # must reach the editor instead of silently falling back to a hex view.
+    module_source = b'export const enabled = true;\n'
+    for module_name in ('module.mjs', 'module.es6'):
+        api._data = struct.pack('>I', len(module_source)) + module_source
+        api._pools = [{'files': [{'name': module_name, 'path': module_name,
+                                  'entry_offset': 0, 'flags': qt_resources.FLAG_FILE,
+                                  'size': len(module_source), 'compressed': False}]}]
+        module_result = api.read_resource(0, 0)
+        assert module_result['kind'] == 'text', (module_name, module_result)
+        assert module_result['text'].encode('ascii') == module_source
+
     with tempfile.TemporaryDirectory(prefix='nexa-qt-write-') as temp:
         exe = os.path.join(temp, 'HD-Player.exe')
         original_image, _link = make_pe_pool(exe)
