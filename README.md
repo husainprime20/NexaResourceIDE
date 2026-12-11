@@ -6,7 +6,8 @@ NexaResource IDE is a desktop workbench for exploring, extracting and patching
 Qt resource pools embedded in PE (`.exe` / `.dll`) binaries. Point it at a Qt
 application, and it will discover the `qres` pools, list every file inside
 them (QML, JavaScript, images, SVGs, JSON, QSS…), and let you inspect, edit,
-extract and patch them.
+extract and patch them. It also includes a read-only static-analysis workbench
+for general PE and .NET binaries, whether or not they contain Qt resources.
 
 Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon design system
 (legacy PySide6 UI still ships in-repo — see *Legacy UI*).
@@ -31,7 +32,9 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
   Inspector / Output dock) persist.
 - **Binary loading** — open a PE file (Ctrl+O or drag & drop); scanned on a
   background thread with live Output-panel logging and PE architecture
-  detection. Resource decoding, extraction and text editing have no arbitrary
+  detection. Non-Qt PEs remain available to the static analysis views; resource
+  browsing, extraction and patching require a recognized Qt pool. Resource
+  decoding, extraction and text editing have no arbitrary
   50 MB / 512 KB byte caps. The inspector's small hex preview stays lightweight;
   the dedicated Hex workspace reads larger files in bounded pages.
 - **Pool browser** — every Qt resource pool found in the image is listed with
@@ -50,6 +53,14 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
     Search supports hex patterns (for example `DE AD BE EF`) and UTF-8 text.
   - Always-on inspector card: type chip, properties table, 96-byte hex preview
     and a one-click **Hex view** action
+- **Static reverse-engineering workbench** (`Ctrl+Shift+A`) — read-only analysis
+  inspired by Ghidra and dnSpy: PE headers, section map/permissions/entropy,
+  imports, exports, overlay and SHA-256; searchable ASCII/UTF-16 strings with
+  jumps into Hex; bounded x86/x64/ARM disassembly at the entry point or an RVA;
+  CLR runtime/assembly/table metadata, TypeDef/MethodDef search and managed IL
+  listings by token. It does **not** execute binaries, reconstruct C# source,
+  or replace a full disassembler/decompiler. Native disassembly uses Capstone;
+  CLR metadata/IL uses dnfile and dncil.
 - **Patch & Rebuild** — edits are tracked per tab (dirty dot). `F7` writes
   the active resource into the selected executable; `Ctrl+F7` / **Rebuild**
   stages all edited tabs in a temporary image, verifies them together, then
@@ -72,10 +83,15 @@ Built with **pywebview + WebView2** · HTML/CSS/JS frontend · glass & neon desi
   then reopens the exact selected path, rescans, reads the edited resource
   back and reports its disk SHA-256. First `.bak` kept, atomic replace. A
   locked target is refused—no reboot-time replacement is queued. **Disk
-  verification is not a runtime launch test**: close/restart BlueStacks and
-  verify the UI yourself; restore the `.bak` if it fails. Any PE modification
-  also invalidates an existing Authenticode signature; the `.bak` remains the
-  original signed image.
+  verification is not a runtime launch test**: edited QML/JS is not compiled
+  or syntax-checked, and BlueStacks is not launched. Restore the `.bak` if the
+  application fails; verify the UI yourself. Editing a genuinely
+  signed PE invalidates its Authenticode signature. The writer conservatively
+  refuses PEs with a structurally plausible certificate record; that check does
+  **not** validate the PKCS#7 data or publisher signature, and does not diagnose
+  any particular launch failure. NexaResource IDE cannot re-sign an executable
+  or preserve its publisher signature; use an unsigned test build or a supported
+  customization path when working with signed binaries.
 - **Strip ALL AOT (advanced)** — manually invalidates every embedded QV4
   bytecode unit and may prevent startup if matching QML/JS sources are absent.
   It is deliberately separate from Patch/Rebuild and should only be used with
@@ -148,7 +164,7 @@ python run_gui.py
 ```
 
 Requirements: Python 3.9+ with **WebView2** (bundled with Microsoft Edge on
-Windows 10/11), `pywebview`, `pefile` and `zstandard`.
+Windows 10/11), `pywebview`, `pefile`, `zstandard`, Capstone, dnfile and dncil.
 
 ### Legacy Qt UI
 
@@ -163,9 +179,9 @@ python run_gui.py --legacy-qt
 
 **Option A — pre-built (CI):** every push to the development branch runs
 `.github/workflows/windows-exe.yml` on `windows-latest`. Grab the
-`NexaResourceIDE-Windows-3.3.1` artifact from the **Windows EXE** workflow run
+`NexaResourceIDE-Windows-3.3.2` artifact from the **Windows EXE** workflow run
 (GitHub → Actions). It contains a single, windowed `NexaResourceIDE.exe`
-(icon, version metadata 3.3.1.0). The frozen exe boots the webview UI;
+(icon, version metadata 3.3.2.0). The frozen exe boots the webview UI;
 `--version` prints and exits without opening a window (used by CI).
 
 **Option B — local build:** on a Windows machine with Python 3.9+:

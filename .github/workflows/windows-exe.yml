@@ -33,6 +33,9 @@ jobs:
       - name: Qt-compatible writer and runtime-cache regression
         run: python tools/check_qt_write.py
 
+      - name: Static PE/CLR analysis regression
+        run: python tools/check_binary_analysis.py
+
       - name: Embed YouTube API key (optional, from secret)
         shell: pwsh
         env:
@@ -70,7 +73,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NexaResourceIDE-Windows-3.3.1
+          name: NexaResourceIDE-Windows-3.3.2
           path: dist/NexaResourceIDE.exe
           if-no-files-found: error
           retention-days: 30

@@ -16,7 +16,8 @@ def install_pyside6():
     base = os.path.dirname(os.path.abspath(__file__))
     venv_python = os.path.join(base, "venv", "Scripts", "python.exe") if os.name == "nt" else os.path.join(base, "venv", "bin", "python")
     print(f"Installing PySide6 in {venv_python}...")
-    subprocess.run([venv_python, "-m", "pip", "install", "--no-cache-dir", "PySide6", "pefile", "pyelftools", "zstandard"])
+    subprocess.run([venv_python, "-m", "pip", "install", "--no-cache-dir", "PySide6",
+                    "pefile", "pyelftools", "zstandard", "capstone", "dnfile", "dncil"])
 
 def main():
     create_venv()

@@ -198,6 +198,7 @@ function renderRecent() {
 let pollTimer = null;
 async function startScan(path) {
   if (S.scanRunning) return toast('A scan is already running…');
+  if ($('#analysisModal').classList.contains('on')) closeBinaryAnalysis();
   try {
     const r = await rpc('start_scan', path || null);
     if (r && r.cancelled) return;
@@ -260,7 +261,10 @@ async function pollBridge() {
     $('#stFile').textContent = sc.fileName || '—';
     $('#tbPillText').textContent = 'NexaResource — ' + (sc.fileName || 'binary');
     $('#toolStatus').textContent = 'READY';
-    $('#welcomeStats').textContent = `${fmtNum(totalFiles())} resources · PE ${S.arch !== 'unknown' ? S.arch : ''} · Qt`.replace('  ', ' ');
+    const archLabel = S.arch !== 'unknown' ? S.arch : 'unknown architecture';
+    $('#welcomeStats').textContent = S.pools.length
+      ? `${fmtNum(totalFiles())} resources · PE ${archLabel} · Qt pools found`
+      : `PE ${archLabel} · no Qt resources detected · static analysis available`;
     logLine('ok', `Scan complete: ${S.pools.length} pool(s), ${fmtNum(totalFiles())} files`);
     pushRecent(sc.fileName, sc.filePath);
     if (S.pools.length) selectPool(0);
@@ -725,10 +729,360 @@ async function openSelected() {
   } catch (e) { toast(e.message); }
 }
 
+/* ───────────────────────── static binary analysis ───────────────────────── */
+let analysisReport = null;
+let analysisActiveTab = 'overview';
+let analysisLoadId = 0;
+let analysisNativeId = 0;
+let analysisStringId = 0;
+let analysisMemberId = 0;
+let analysisIlId = 0;
+let analysisStringState = { query: '', encoding: 'both', nextOffset: 0, rows: [], hasMore: false };
+let analysisMemberState = { query: '', next: 0, rows: [], total: 0, hasMore: false };
+
+function closeBinaryAnalysis() {
+  analysisLoadId++; analysisNativeId++; analysisStringId++; analysisMemberId++; analysisIlId++;
+  $('#analysisModal').classList.remove('on');
+  $('#analysisModal').setAttribute('aria-hidden', 'true');
+}
+async function openBinaryAnalysis() {
+  if (!S.binaryLoaded) return toast('Open a PE binary first');
+  const loadId = ++analysisLoadId;
+  analysisNativeId++; analysisStringId++; analysisMemberId++; analysisIlId++;
+  analysisReport = null;
+  analysisActiveTab = 'overview';
+  analysisStringState = { query: '', encoding: 'both', nextOffset: 0, rows: [], hasMore: false };
+  analysisMemberState = { query: '', next: 0, rows: [], total: 0, hasMore: false };
+  $('#analysisModal').classList.add('on');
+  $('#analysisModal').setAttribute('aria-hidden', 'false');
+  $('#analysisSubtitle').textContent = `${S.binaryName || fileName(S.binaryPath)} · read-only analysis`;
+  $('#analysisStatus').textContent = 'Parsing PE headers and metadata…';
+  $('#analysisBody').innerHTML = '<div class="analysis-empty">Reading the loaded image…</div>';
+  $$('.analysis-tab').forEach(button => {
+    const active = button.dataset.analysisTab === 'overview';
+    button.classList.toggle('on', active);
+    button.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  try {
+    const report = await rpc('binary_analysis');
+    if (loadId !== analysisLoadId) return;
+    if (!report || !report.ok) throw new Error((report && report.error) || 'Static analysis failed');
+    analysisReport = report;
+    $('#analysisSubtitle').textContent = `${report.name || fileName(report.path)} · ${report.architecture} · ${fmtBytes(report.file_size)}`;
+    $('#analysisStatus').textContent = `SHA-256 ${report.sha256}`;
+    renderAnalysisTab();
+    logLine('info', `Static analysis opened for ${report.name || 'binary'} — no code executed`);
+  } catch (error) {
+    if (loadId !== analysisLoadId) return;
+    $('#analysisStatus').textContent = 'Analysis unavailable';
+    $('#analysisBody').innerHTML = `<div class="analysis-empty error">${esc(error.message || 'Analysis failed')}</div>`;
+  }
+}
+function selectAnalysisTab(tab) {
+  const allowed = ['overview', 'symbols', 'strings', 'native', 'dotnet'];
+  if (!allowed.includes(tab)) return;
+  if (tab !== analysisActiveTab) {
+    analysisNativeId++; analysisStringId++; analysisMemberId++; analysisIlId++;
+  }
+  analysisActiveTab = tab;
+  $$('.analysis-tab').forEach(button => {
+    const active = button.dataset.analysisTab === tab;
+    button.classList.toggle('on', active);
+    button.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  renderAnalysisTab();
+}
+function analysisValue(value) { return value === null || value === undefined || value === '' ? '—' : esc(value); }
+function analysisHex(value, width=8) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? '0x' + Math.trunc(n).toString(16).toUpperCase().padStart(width, '0') : '—';
+}
+function analysisJump(offset) {
+  if (offset === null || offset === undefined || offset === '') return '<span class="analysis-muted">—</span>';
+  const n = Number(offset);
+  return Number.isSafeInteger(n) && n >= 0
+    ? `<button class="analysis-jump" data-jump-offset="${n}" title="Open this file offset in Hex">HEX</button>`
+    : '<span class="analysis-muted">—</span>';
+}
+function renderAnalysisTab() {
+  if (!analysisReport) return;
+  const filterWrap = $('#analysisFilterWrap');
+  filterWrap.hidden = !['overview', 'symbols'].includes(analysisActiveTab);
+  $('#analysisFilter').value = '';
+  $('#analysisFilter').placeholder = analysisActiveTab === 'overview' ? 'Filter sections…' : 'Filter symbols…';
+  if (analysisActiveTab === 'overview') renderAnalysisOverview();
+  else if (analysisActiveTab === 'symbols') renderAnalysisSymbols();
+  else if (analysisActiveTab === 'strings') renderAnalysisStrings();
+  else if (analysisActiveTab === 'native') renderAnalysisNative();
+  else renderAnalysisDotnet();
+}
+function renderAnalysisOverview() {
+  const r = analysisReport, ep = r.entry_point || {}, sec = r.security_directory || {};
+  const kpis = [
+    ['ARCHITECTURE', r.architecture], ['ENTRY POINT', analysisHex(ep.rva)],
+    ['SECTIONS', fmtNum(r.section_count)], ['IMPORTS / EXPORTS', `${fmtNum(r.import_count)} / ${fmtNum(r.export_count)}`],
+  ];
+  const sectionRows = (r.sections || []).map(section => {
+    const access = `${section.read ? 'R' : '–'}${section.write ? 'W' : '–'}${section.execute ? 'X' : '–'}`;
+    const search = `${section.name} ${analysisHex(section.rva)} ${access}`.toLowerCase();
+    return `<tr class="analysis-filter-row" data-search="${esc(search)}"><td class="mono">${analysisValue(section.name)}</td><td class="mono">${analysisHex(section.rva)}</td><td class="mono">${fmtBytes(section.virtual_size)}</td><td class="mono">${analysisHex(section.raw_offset)}</td><td class="mono">${fmtBytes(section.raw_size)}</td><td class="mono">${Number(section.entropy || 0).toFixed(3)}</td><td class="mono perms ${section.execute ? 'exec' : ''}">${access}</td><td>${analysisJump(section.raw_offset)}</td></tr>`;
+  }).join('');
+  const protections = [
+    ['ASLR', r.aslr], ['DEP / NX', r.dep], ['CFG', r.cfg], ['Large address aware', r.large_address_aware],
+  ].map(([label, value]) => `<span class="analysis-badge ${value ? 'good' : ''}">${esc(label)} · ${value ? 'ON' : 'OFF'}</span>`).join('');
+  const certLabel = sec.plausible_certificate_record
+    ? '<span class="analysis-badge warn">WIN_CERTIFICATE record found · trust not verified</span>'
+    : '<span class="analysis-badge">No structurally plausible certificate record detected</span>';
+  const certDetail = sec.size
+    ? `Security directory: file ${analysisHex(sec.file_offset)} · ${fmtBytes(sec.size)}.`
+    : 'No security-directory range is declared.';
+  const parseWarnings = (r.warnings || []).slice(0, 8)
+    .map(warning => `<p class="analysis-note warning">${esc(warning)}</p>`).join('');
+  const managed = r.managed && r.managed.present
+    ? (r.managed.parsed ? `${analysisValue(r.managed.metadata_version)} · ${fmtNum(r.managed.types)} types · ${fmtNum(r.managed.methods)} methods` : analysisValue(r.managed.reason))
+    : 'Native PE (no CLR directory detected)';
+  $('#analysisBody').innerHTML = `
+    <div class="analysis-kpis">${kpis.map(([label, value]) => `<div class="analysis-kpi"><span>${esc(label)}</span><b>${analysisValue(value)}</b></div>`).join('')}</div>
+    <div class="analysis-grid">
+      <section class="analysis-panel"><header>IMAGE</header><dl class="analysis-dl">
+        <dt>File</dt><dd class="mono">${analysisValue(r.name)}</dd>
+        <dt>Machine</dt><dd>${analysisValue(r.architecture)} <span class="mono">(${analysisHex(r.machine, 4)})</span></dd>
+        <dt>Image base</dt><dd class="mono">${analysisHex(r.image_base, r.pe32_plus ? 16 : 8)}</dd>
+        <dt>Entry point</dt><dd class="mono">RVA ${analysisHex(ep.rva)} · VA ${analysisHex(ep.va, r.pe32_plus ? 16 : 8)} · file ${analysisHex(ep.file_offset)}</dd>
+        <dt>Entry section</dt><dd class="mono">${analysisValue(ep.section)}</dd>
+        <dt>Subsystem</dt><dd>${analysisValue(r.subsystem)}</dd>
+        <dt>Timestamp</dt><dd class="mono">${analysisValue(r.built_utc || `raw ${analysisHex(r.timestamp)}`)}</dd>
+        <dt>Image size</dt><dd class="mono">${fmtBytes(r.size_of_image)} · headers ${fmtBytes(r.size_of_headers)}</dd>
+        <dt>Overlay</dt><dd class="mono">${r.overlay && r.overlay.offset !== null ? `${fmtBytes(r.overlay.size)} at ${analysisHex(r.overlay.offset)}` : '—'}</dd>
+        <dt>CLR</dt><dd>${managed}</dd>
+      </dl></section>
+      <section class="analysis-panel"><header>LOADER / SIGNING INDICATORS</header><div class="analysis-badges">${protections}${certLabel}</div><p class="analysis-note">${esc(certDetail)} Certificate detection is structural only; Authenticode trust and publisher identity are not verified.</p><p class="analysis-note">Static inspection only: the file was not executed.</p>${parseWarnings}</section>
+    </div>
+    <section class="analysis-panel analysis-section-panel"><header>SECTIONS <span>${fmtNum(r.section_count)}${r.sections_truncated ? ' · truncated' : ''}</span></header>
+      <div class="analysis-table-wrap"><table><thead><tr><th>Name</th><th>RVA</th><th>Virtual</th><th>Raw offset</th><th>Raw size</th><th>Entropy</th><th>RWX</th><th></th></tr></thead><tbody>${sectionRows || '<tr><td colspan="8" class="analysis-empty">No sections reported.</td></tr>'}</tbody></table></div>
+    </section>`;
+  applyAnalysisFilter();
+}
+function renderAnalysisSymbols() {
+  const r = analysisReport, imports = r.imports || [], exports = r.exports || [];
+  const importRows = imports.map(item => {
+    const search = `${item.dll} ${item.name} ${item.ordinal ?? ''}`.toLowerCase();
+    return `<tr class="analysis-filter-row" data-search="${esc(search)}"><td class="mono">${analysisValue(item.dll)}</td><td class="mono">${analysisValue(item.name)}</td><td class="mono">${item.ordinal === null ? '—' : fmtNum(item.ordinal)}</td><td class="mono">${analysisHex(item.iat_rva)}</td><td>${analysisJump(item.file_offset)}</td></tr>`;
+  }).join('');
+  const exportRows = exports.map(item => {
+    const search = `${item.name} ${item.ordinal} ${analysisHex(item.rva)}`.toLowerCase();
+    return `<tr class="analysis-filter-row" data-search="${esc(search)}"><td class="mono">${analysisValue(item.name)}</td><td class="mono">${fmtNum(item.ordinal)}</td><td class="mono">${analysisHex(item.rva)}</td><td class="mono">${analysisValue(item.forwarder)}</td><td>${analysisJump(item.file_offset)}</td></tr>`;
+  }).join('');
+  $('#analysisBody').innerHTML = `
+    <div class="analysis-grid">
+      <section class="analysis-panel"><header>IMPORT ADDRESS TABLE <span>${fmtNum(r.import_count)}${r.imports_truncated ? ' · first 5,000 shown' : ''}</span></header>
+        <div class="analysis-table-wrap"><table><thead><tr><th>DLL</th><th>Imported symbol</th><th>Ordinal</th><th>IAT RVA</th><th></th></tr></thead><tbody>${importRows || '<tr><td colspan="5" class="analysis-empty">No parsed imports in this image.</td></tr>'}</tbody></table></div>
+      </section>
+      <section class="analysis-panel"><header>EXPORTS <span>${fmtNum(r.export_count)}${r.exports_truncated ? ' · first 5,000 shown' : ''}</span></header>
+        <div class="analysis-table-wrap"><table><thead><tr><th>Export</th><th>Ordinal</th><th>RVA</th><th>Forwarder</th><th></th></tr></thead><tbody>${exportRows || '<tr><td colspan="5" class="analysis-empty">No parsed exports in this image.</td></tr>'}</tbody></table></div>
+      </section>
+    </div>
+    <p class="analysis-note">Imports are external references, not complete cross-references. Use the native-code view for a bounded entry-point/ RVA disassembly window.</p>`;
+  applyAnalysisFilter();
+}
+function applyAnalysisFilter() {
+  const query = String($('#analysisFilter').value || '').trim().toLowerCase();
+  $$('.analysis-filter-row', $('#analysisBody')).forEach(row => {
+    row.hidden = !!query && !(row.dataset.search || '').includes(query);
+  });
+}
+function renderAnalysisStrings() {
+  $('#analysisBody').innerHTML = `
+    <div class="analysis-controls">
+      <input id="analysisStringQuery" placeholder="Filter text (optional)" autocomplete="off" spellcheck="false">
+      <select id="analysisStringEncoding" aria-label="String encoding"><option value="both">ASCII + UTF-16</option><option value="ascii">ASCII</option><option value="utf16le">UTF-16LE</option><option value="utf16be">UTF-16BE</option></select>
+      <button id="analysisStringSearch" class="btn-mini primary">Search strings</button>
+    </div>
+    <p class="analysis-note">Printable runs of 4+ characters, with file offsets. This is a strings view, not semantic recovery.</p>
+    <div id="analysisStringResults" class="analysis-table-wrap"><div class="analysis-empty">Scanning…</div></div>
+    <div class="analysis-more-wrap"><button id="analysisStringMore" class="btn-mini" hidden>Load 200 more</button></div>`;
+  $('#analysisStringQuery').value = analysisStringState.query;
+  $('#analysisStringEncoding').value = analysisStringState.encoding;
+  $('#analysisStringSearch').addEventListener('click', () => searchAnalysisStrings(false));
+  $('#analysisStringQuery').addEventListener('keydown', event => { if (event.key === 'Enter') searchAnalysisStrings(false); });
+  $('#analysisStringEncoding').addEventListener('change', () => searchAnalysisStrings(false));
+  $('#analysisStringMore').addEventListener('click', () => searchAnalysisStrings(true));
+  void searchAnalysisStrings(false);
+}
+async function searchAnalysisStrings(append) {
+  if (analysisActiveTab !== 'strings') return;
+  const query = $('#analysisStringQuery').value || '';
+  const encoding = $('#analysisStringEncoding').value || 'both';
+  if (!append) analysisStringState = { query, encoding, nextOffset: 0, rows: [], hasMore: false };
+  const start = append ? analysisStringState.nextOffset : 0;
+  const requestId = ++analysisStringId;
+  const status = $('#analysisStatus');
+  if (status) status.textContent = `Searching ${encoding} strings from ${analysisHex(start)}…`;
+  try {
+    const result = await rpc('binary_strings', query, encoding, start, 200);
+    if (requestId !== analysisStringId || analysisActiveTab !== 'strings') return;
+    if (!result || !result.ok) throw new Error((result && result.error) || 'String search failed');
+    analysisStringState.query = query; analysisStringState.encoding = encoding;
+    analysisStringState.rows = append ? analysisStringState.rows.concat(result.strings || []) : (result.strings || []);
+    analysisStringState.nextOffset = Number(result.next_offset || 0);
+    analysisStringState.hasMore = !!result.has_more;
+    renderAnalysisStringRows();
+    if (status) status.textContent = `${fmtNum(analysisStringState.rows.length)} strings shown · ${fmtBytes(result.file_size)} scanned`;
+  } catch (error) {
+    if (requestId !== analysisStringId || analysisActiveTab !== 'strings') return;
+    if (status) status.textContent = `String search failed: ${error.message || error}`;
+    $('#analysisStringResults').innerHTML = `<div class="analysis-empty error">${esc(error.message || 'String search failed')}</div>`;
+  }
+}
+function renderAnalysisStringRows() {
+  const rows = analysisStringState.rows.map(item => `<tr><td class="mono">${analysisHex(item.offset)}</td><td class="mono">${esc(item.encoding)}</td><td class="mono">${fmtNum(item.length)}${item.truncated ? '+' : ''}</td><td class="analysis-string-text">${esc(item.text)}${item.truncated ? '…' : ''}</td><td>${analysisJump(item.offset)}</td></tr>`).join('');
+  $('#analysisStringResults').innerHTML = `<table><thead><tr><th>File offset</th><th>Encoding</th><th>Length</th><th>String</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="5" class="analysis-empty">No strings matched.</td></tr>'}</tbody></table>`;
+  const more = $('#analysisStringMore');
+  more.hidden = !analysisStringState.hasMore;
+  more.disabled = false;
+}
+function renderAnalysisNative() {
+  const ep = analysisReport.entry_point || {};
+  $('#analysisBody').innerHTML = `
+    <div class="analysis-controls"><label class="analysis-rva-label">START RVA <input id="analysisRva" class="mono" value="${analysisHex(ep.rva)}" spellcheck="false"></label><button id="analysisDisassemble" class="btn-mini primary">Disassemble</button><span class="analysis-note">Bounded window · x86/x64/ARM support</span></div>
+    <div id="analysisNativeResults" class="analysis-table-wrap"><div class="analysis-empty">Decoding the entry point…</div></div>`;
+  $('#analysisDisassemble').addEventListener('click', () => loadAnalysisDisassembly($('#analysisRva').value));
+  $('#analysisRva').addEventListener('keydown', event => { if (event.key === 'Enter') loadAnalysisDisassembly($('#analysisRva').value); });
+  void loadAnalysisDisassembly(analysisHex(ep.rva));
+}
+async function loadAnalysisDisassembly(value) {
+  if (analysisActiveTab !== 'native') return;
+  const rva = parseHexOffset(value);
+  const host = $('#analysisNativeResults');
+  if (!Number.isFinite(rva)) { host.innerHTML = '<div class="analysis-empty error">Enter an RVA such as 0x1000.</div>'; return; }
+  $('#analysisRva').value = analysisHex(rva);
+  const requestId = ++analysisNativeId;
+  host.innerHTML = '<div class="analysis-empty">Disassembling the bounded window…</div>';
+  try {
+    const result = await rpc('binary_disassemble', rva, 160);
+    if (requestId !== analysisNativeId || analysisActiveTab !== 'native') return;
+    if (!result || !result.ok) throw new Error((result && result.error) || 'Disassembly failed');
+    const rows = (result.instructions || []).map(insn => {
+      const target = Number.isSafeInteger(insn.target) ? `<button class="analysis-target" data-disasm-rva="${insn.target}">${analysisHex(insn.target)}</button>` : '';
+      return `<tr><td class="mono">${analysisHex(insn.rva)}</td><td class="mono analysis-bytes">${esc(insn.bytes)}</td><td><span class="analysis-kind ${esc(insn.kind)}">${esc(insn.mnemonic)}</span></td><td class="mono">${esc(insn.operands)}</td><td class="mono">${target}</td><td>${analysisJump(insn.file_offset)}</td></tr>`;
+    }).join('');
+    const warning = result.executable_section ? '' : '<p class="analysis-note warning">The requested RVA is not in a section marked executable; the listing may be data.</p>';
+    const truncated = result.truncated ? '<p class="analysis-note">Instruction/byte limit reached; enter another RVA to continue.</p>' : '';
+    host.innerHTML = `${warning}<p class="analysis-note">${esc(result.architecture)} · section ${analysisValue(result.section)} · RVA ${analysisHex(result.rva)} · file ${analysisHex(result.file_offset)} · ${fmtBytes(result.bytes_read)} read</p><table><thead><tr><th>RVA</th><th>Bytes</th><th>Mnemonic</th><th>Operands</th><th>Target RVA</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="6" class="analysis-empty">No instructions decoded.</td></tr>'}</tbody></table>${truncated}`;
+    $('#analysisStatus').textContent = `${fmtNum(rows ? result.instructions.length : 0)} native instructions · static only`;
+  } catch (error) {
+    if (requestId !== analysisNativeId || analysisActiveTab !== 'native') return;
+    host.innerHTML = `<div class="analysis-empty error">${esc(error.message || 'Disassembly failed')}</div>`;
+    $('#analysisStatus').textContent = 'Native disassembly unavailable';
+  }
+}
+function renderAnalysisDotnet() {
+  const managed = analysisReport.managed || {};
+  if (!managed.present) {
+    $('#analysisBody').innerHTML = '<div class="analysis-empty">No CLR header detected. Native PE analysis is available in the other views.</div>';
+    return;
+  }
+  if (!managed.parsed) {
+    $('#analysisBody').innerHTML = `<div class="analysis-empty error">${analysisValue(managed.reason || 'CLR metadata could not be parsed')}</div>`;
+    return;
+  }
+  const assemblyRows = (managed.assemblies || []).map(row => `<tr><td class="mono">${analysisValue(row.name)}</td><td class="mono">${analysisValue(row.version)}</td><td>${analysisValue(row.culture || 'neutral')}</td></tr>`).join('');
+  const tableRows = (managed.tables || []).map(row => `<tr><td class="mono">${analysisValue(row.name)}</td><td class="mono">${fmtNum(row.count)}</td></tr>`).join('');
+  $('#analysisBody').innerHTML = `
+    <div class="analysis-kpis"><div class="analysis-kpi"><span>CLR RUNTIME</span><b>${analysisValue(managed.runtime)}</b></div><div class="analysis-kpi"><span>METADATA</span><b>${analysisValue(managed.metadata_version)}</b></div><div class="analysis-kpi"><span>TYPES / METHODS</span><b>${fmtNum(managed.types)} / ${fmtNum(managed.methods)}</b></div><div class="analysis-kpi"><span>IL ONLY</span><b>${managed.il_only ? 'YES' : 'NO / MIXED'}</b></div></div>
+    <div class="analysis-grid"><section class="analysis-panel"><header>ASSEMBLIES</header><div class="analysis-table-wrap"><table><thead><tr><th>Name</th><th>Version</th><th>Culture</th></tr></thead><tbody>${assemblyRows || '<tr><td colspan="3" class="analysis-empty">No Assembly row (possibly a netmodule).</td></tr>'}</tbody></table></div><p class="analysis-note">CLR entry point ${analysisValue(managed.entry_point)} · metadata RVA ${analysisHex(managed.metadata_rva)} · ${fmtBytes(managed.metadata_size)}</p></section>
+      <section class="analysis-panel"><header>METADATA TABLE COUNTS</header><div class="analysis-table-wrap"><table><thead><tr><th>Table</th><th>Rows</th></tr></thead><tbody>${tableRows || '<tr><td colspan="2" class="analysis-empty">No metadata tables were parsed.</td></tr>'}</tbody></table></div></section></div>
+    <section class="analysis-panel analysis-members"><header>METHOD DEFINITIONS <span>token-based IL listing · not reconstructed C#</span></header>
+      <div class="analysis-controls"><input id="analysisMemberQuery" placeholder="Search namespace, type or method…" autocomplete="off" spellcheck="false"><button id="analysisMemberSearch" class="btn-mini primary">Search methods</button></div>
+      <div id="analysisMemberResults" class="analysis-table-wrap"><div class="analysis-empty">Loading metadata rows…</div></div>
+      <div class="analysis-more-wrap"><button id="analysisMemberMore" class="btn-mini" hidden>Load next page</button></div>
+      <div id="analysisIlPanel" class="analysis-il-panel" hidden></div>
+    </section>`;
+  $('#analysisMemberQuery').value = analysisMemberState.query;
+  $('#analysisMemberSearch').addEventListener('click', () => loadManagedMembers(false));
+  $('#analysisMemberQuery').addEventListener('keydown', event => { if (event.key === 'Enter') loadManagedMembers(false); });
+  $('#analysisMemberMore').addEventListener('click', () => loadManagedMembers(true));
+  void loadManagedMembers(false);
+}
+async function loadManagedMembers(append) {
+  if (analysisActiveTab !== 'dotnet') return;
+  const query = $('#analysisMemberQuery').value || '';
+  if (!append) analysisMemberState = { query, next: 0, rows: [], total: 0, hasMore: false };
+  const start = append ? analysisMemberState.next : 0;
+  const requestId = ++analysisMemberId;
+  $('#analysisStatus').textContent = `Searching CLR method metadata from row ${fmtNum(start)}…`;
+  try {
+    const result = await rpc('managed_members', query, start, 200);
+    if (requestId !== analysisMemberId || analysisActiveTab !== 'dotnet') return;
+    if (!result || !result.ok) throw new Error((result && result.error) || 'CLR member search failed');
+    analysisMemberState.query = query;
+    analysisMemberState.rows = append ? analysisMemberState.rows.concat(result.members || []) : (result.members || []);
+    analysisMemberState.next = start + (result.members || []).length;
+    analysisMemberState.total = Number(result.total || 0);
+    analysisMemberState.hasMore = !!result.has_more;
+    renderManagedRows();
+    $('#analysisStatus').textContent = `${fmtNum(analysisMemberState.rows.length)} of ${fmtNum(analysisMemberState.total)} methods shown`;
+  } catch (error) {
+    if (requestId !== analysisMemberId || analysisActiveTab !== 'dotnet') return;
+    $('#analysisMemberResults').innerHTML = `<div class="analysis-empty error">${esc(error.message || 'CLR member search failed')}</div>`;
+    $('#analysisStatus').textContent = 'CLR member search unavailable';
+  }
+}
+function renderManagedRows() {
+  const rows = analysisMemberState.rows.map(item => `<tr><td class="mono">${analysisHex(item.token)}</td><td class="mono">${esc(item.type)}</td><td class="mono">${esc(item.name)}</td><td class="mono">${item.has_body ? analysisHex(item.rva) : '—'}</td><td><button class="analysis-jump" data-il-token="${analysisHex(item.token)}" ${item.has_body ? '' : 'disabled'}>VIEW IL</button></td><td>${analysisJump(item.file_offset)}</td></tr>`).join('');
+  $('#analysisMemberResults').innerHTML = `<table><thead><tr><th>Token</th><th>Type</th><th>Method</th><th>RVA</th><th></th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="6" class="analysis-empty">No methods matched.</td></tr>'}</tbody></table>`;
+  $('#analysisMemberMore').hidden = !analysisMemberState.hasMore;
+  $('#analysisMemberMore').disabled = false;
+}
+async function loadManagedIL(token) {
+  const panel = $('#analysisIlPanel');
+  const requestId = ++analysisIlId;
+  panel.hidden = false;
+  panel.innerHTML = '<div class="analysis-empty">Decoding method body…</div>';
+  try {
+    const result = await rpc('managed_il', token);
+    if (requestId !== analysisIlId || analysisActiveTab !== 'dotnet') return;
+    if (!result || !result.ok) throw new Error((result && result.error) || 'IL decode failed');
+    const rows = (result.instructions || []).map(item => `<tr><td class="mono">${analysisHex(item.offset, 4)}</td><td class="mono analysis-bytes">${esc(item.bytes)}</td><td class="mono">${esc(item.opcode)}</td><td class="mono">${esc(item.operand)}</td></tr>`).join('');
+    panel.innerHTML = `<header>${analysisValue(result.name)} <span>${analysisValue(result.token)} · RVA ${analysisHex(result.rva)} · ${fmtNum(result.code_size)} IL bytes · max stack ${fmtNum(result.max_stack)}</span></header><div class="analysis-table-wrap"><table><thead><tr><th>IL offset</th><th>Bytes</th><th>Opcode</th><th>Operand / token</th></tr></thead><tbody>${rows || '<tr><td colspan="4" class="analysis-empty">No IL instructions.</td></tr>'}</tbody></table></div><p class="analysis-note">${esc(result.note || 'IL listing; no C# source reconstruction.')}${result.truncated ? ' · instruction limit reached' : ''}</p>`;
+  } catch (error) {
+    if (requestId !== analysisIlId || analysisActiveTab !== 'dotnet') return;
+    panel.innerHTML = `<div class="analysis-empty error">${esc(error.message || 'IL decode failed')}</div>`;
+  }
+}
+async function jumpToAnalysisOffset(offset) {
+  const value = Number(offset);
+  if (!Number.isSafeInteger(value) || value < 0) return;
+  closeBinaryAnalysis();
+  openBinaryHex();
+  const tab = S.tabs.find(item => item.id === 'binary:hex');
+  if (!tab) return;
+  tab.hexLastMatch = value; tab.hexMatchLength = 1;
+  await loadHexPage(tab, value);
+  const row = $(`.hex-row[data-offset="${Math.floor(value / 16) * 16}"]`, $('#hexView'));
+  if (row) row.scrollIntoView({ block: 'center' });
+}
+function bindAnalysisUI() {
+  $$('.analysis-tab').forEach(button => button.addEventListener('click', () => selectAnalysisTab(button.dataset.analysisTab)));
+  $('#analysisClose').addEventListener('click', closeBinaryAnalysis);
+  $('#analysisModal').addEventListener('click', event => { if (event.target.id === 'analysisModal') closeBinaryAnalysis(); });
+  $('#analysisFilter').addEventListener('input', applyAnalysisFilter);
+  $('#analysisBody').addEventListener('click', event => {
+    const jump = event.target.closest('[data-jump-offset]');
+    if (jump) { jumpToAnalysisOffset(jump.dataset.jumpOffset); return; }
+    const target = event.target.closest('[data-disasm-rva]');
+    if (target) { loadAnalysisDisassembly(analysisHex(target.dataset.disasmRva)); return; }
+    const il = event.target.closest('[data-il-token]');
+    if (il) { loadManagedIL(il.dataset.ilToken); }
+  });
+}
+
 /* ───────────────────────── command palette ───────────────────────── */
 const COMMANDS = [
-  { t: 'Open binary…', d: 'Pick a PE file with Qt resources', k: 'Ctrl+O', ico: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>', run: () => startScan(null) },
+  { t: 'Open binary…', d: 'Open any PE; Qt resources are optional for static analysis', k: 'Ctrl+O', ico: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>', run: () => startScan(null) },
   { t: 'Open loaded binary in Hex view', d: 'Browse bytes and search the complete executable', k: 'Ctrl+Shift+H', ico: '<path d="M4 5h16M4 12h16M4 19h16"/><path d="M8 3v4M16 10v4M10 17v4"/>', run: () => openBinaryHex() },
+  { t: 'Static binary analysis', d: 'Inspect PE sections, symbols, strings, native code and CLR IL', k: 'Ctrl+Shift+A', ico: '<path d="M4 19V5m0 14h16M7 15l4-5 3 2 5-7"/><circle cx="7" cy="15" r="1"/><circle cx="11" cy="10" r="1"/><circle cx="14" cy="12" r="1"/><circle cx="19" cy="5" r="1"/>', run: () => openBinaryAnalysis() },
   { t: 'Find in active Hex tab', d: 'Search hexadecimal bytes or UTF-8 text', k: 'F3', ico: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>', run: () => { if (S.activeTab && S.tabs.some(x => x.id === S.activeTab && x.kind === 'hex')) $('#hexFindInput').focus(); else toast('Open a file in Hex view first'); } },
   { t: 'Rescan current binary', d: 'Re-run pool detection (F5)', k: 'F5', ico: '<path d="M21 12a9 9 0 1 1-2.6-6.3M21 3v6h-6"/>', run: () => rescan() },
   { t: 'Extract all resources', d: 'Dump every payload to a folder', k: '', ico: '<path d="M12 3v12M8 7l4-4 4 4M4 17v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>', run: () => extractAll() },
@@ -816,6 +1170,7 @@ async function stripAot() {
   if (S.stripping) return toast('A Strip AOT run is already in progress…');
   if (S.patching || S.rebuilding) return toast('Wait for the current binary write to finish…');
   if (!requireBinaryLoaded()) return;
+  if ($('#analysisModal').classList.contains('on')) closeBinaryAnalysis();
   const file = $('#binName').textContent;
   const target = $('#binSub').textContent || file;
   const ok = await confirmDialog({
@@ -855,12 +1210,13 @@ async function patchSelected() {
     return toast('Patch works on QML/JS/text resource tabs — open a resource first');
   }
   const content = $('#editArea').value;
+  if ($('#analysisModal').classList.contains('on')) closeBinaryAnalysis();
   const file = $('#binName').textContent;
   const target = $('#binSub').textContent || file;
   const ok = await confirmDialog({
     title: 'Patch into binary', ok: 'Patch',
-    body: `Write ${t.title} into the selected executable at its exact path: ${target}. The backend checks that the target process is stopped, verifies the resource bytes and PE/resource structure, and refreshes only matching QML runtime caches. It does not launch the target application or verify runtime behavior.`,
-    note: t.dirty ? 'The target process must be closed · running images are refused · a .bak is kept before the atomic write' : 'Tab looks unmodified — the engine will verify the existing content and preserve the backup',
+    body: `Write ${t.title} into the selected executable at its exact path: ${target}. The backend checks that the target process is stopped, verifies the resource bytes and PE/resource structure, and refreshes only matching QML runtime caches. It does not compile/parse the edited QML or JavaScript, launch the target, or verify runtime behavior. A structurally plausible Authenticode certificate record triggers a conservative refusal; this check does not validate the signature.`,
+    note: t.dirty ? 'The target process must be closed · certificate-bearing PEs are refused · a .bak is kept before an atomic write' : 'Tab looks unmodified — certificate-bearing PEs are refused and the engine verifies existing content',
   });
   if (!ok) return;
 
@@ -928,10 +1284,11 @@ async function rebuildAll() {
     const content = t.id === S.activeTab ? $('#editArea').value : (t.cache && t.cache.text);
     return { pool_index: ref.poolIdx, file_index: ref.fileIdx, content: content == null ? '' : content };
   });
+  if ($('#analysisModal').classList.contains('on')) closeBinaryAnalysis();
   const ok = await confirmDialog({
     title: 'Rebuild edited resources', ok: `Rebuild ${dirty.length}`,
     body: `Prepare ${dirty.length} resource edit(s) in a temporary copy, validate every edited resource and the PE/resource structure, then commit the finished image to ${target} once. Only matching QML runtime caches are invalidated.`,
-    note: 'Keep the target application closed. If staging or verification fails, the original target stays unchanged. A .bak is kept before the single commit. Disk checks do not prove emulator startup.',
+    note: 'Keep the target application closed. No QML/JS compilation or emulator launch is performed. A structurally plausible Authenticode record triggers a conservative refusal; the check does not validate the signature. Disk checks do not prove startup.',
   });
   if (!ok) return;
 
@@ -1161,7 +1518,7 @@ async function termExec(raw) {
   const [c, ...rest] = cmd.toLowerCase().split(/\s+/);
   const arg = rest.join(' ');
   switch (c) {
-    case 'help': termLine('Commands — help · pools · resources · open · analyze · extract · strip · patch · rebuild · stats · theme <mono|graphite|midnight> · clear'); break;
+    case 'help': termLine('Commands — help · pools · resources · open · analyze (static analysis) · rescan · extract · strip · patch · rebuild · stats · theme <mono|graphite|midnight> · clear'); break;
     case 'stats': {
       const files = totalFiles();
       termLine(`Pools: ${S.pools.length} · Resources: ${fmtNum(files)} · Uncompressed size: ${fmtBytes(totalBytes())} · Arch: ${S.arch || 'unknown'}`);
@@ -1187,7 +1544,8 @@ async function termExec(raw) {
       break;
     }
     case 'open': startScan(null); break;
-    case 'analyze': case 'rescan': rescan(); break;
+    case 'analyze': openBinaryAnalysis(); break;
+    case 'rescan': rescan(); break;
     case 'extract': extractSelected(); break;
     case 'strip': stripAot(); break;
     case 'patch': patchSelected(); break;
@@ -1352,6 +1710,7 @@ const MENU_CMDS = {
   themeMono: () => applyTheme('mono'),
   themeGraphite: () => applyTheme('graphite'),
   themeMidnight: () => applyTheme('midnight'),
+  binaryAnalysis: () => openBinaryAnalysis(),
   stripAot: () => stripAot(),
   patch: () => patchSelected(),
   rebuild: () => rebuildAll(),
@@ -1425,6 +1784,7 @@ function bindAll() {
     hexFindStatus('Ready');
   });
   bindTypeFilter();
+  bindAnalysisUI();
   $('#actOpen').addEventListener('click', openSelected);
   $('#actHex').addEventListener('click', openSelectedHex);
   $('#actExtract').addEventListener('click', extractSelected);
@@ -1490,7 +1850,8 @@ function bindAll() {
   // global keys
   addEventListener('keydown', e => {
     const mod = e.ctrlKey || e.metaKey;
-    if (mod && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); openPalette(); }
+    if (mod && e.shiftKey && (e.key === 'a' || e.key === 'A')) { e.preventDefault(); openBinaryAnalysis(); }
+    else if (mod && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); openPalette(); }
     else if (mod && (e.key === 'o' || e.key === 'O')) { e.preventDefault(); startScan(null); }
     else if (mod && (e.key === 's' || e.key === 'S')) { e.preventDefault(); saveEditorCopy(); }
     else if (mod && (e.key === 'w' || e.key === 'W')) { e.preventDefault(); closeTab(S.activeTab); }
@@ -1506,7 +1867,7 @@ function bindAll() {
     else if (mod && e.key === '1') { e.preventDefault(); togglePanel('showExplorer'); }
     else if (mod && e.key === '2') { e.preventDefault(); togglePanel('showInspector'); }
     else if (mod && e.shiftKey && (e.key === 'C' || e.key === 'c')) { e.preventDefault(); copySelectedPath(); }
-    else if (e.key === 'Escape') { closePalette(); closeMenus(); closeConfirm(false); closeTypePop(); toggleShortcuts(false); if ($('#settings').classList.contains('on')) toggleSettings(); hideSuccessModal(); }
+    else if (e.key === 'Escape') { closePalette(); closeMenus(); closeConfirm(false); closeTypePop(); closeBinaryAnalysis(); toggleShortcuts(false); if ($('#settings').classList.contains('on')) toggleSettings(); hideSuccessModal(); }
     else if (e.key === '/' && !/INPUT|TEXTAREA/.test((e.target.tagName || ''))) { e.preventDefault(); $('#filter').focus(); }
   });
   // drag & drop (best-effort; webviews may not expose full path)
@@ -1527,7 +1888,7 @@ function boot() {
   loadSettings(); saveSettings(); bindAll(); renderRecent(); applyTheme(S.settings.theme); applyPanelVisibility();
   S.tabs = [{ id: 'welcome', kind: 'welcome', title: 'Welcome' }];
   activateTab('welcome');
-  logLine('info', 'NexaResource IDE v3.3.1 ready. Open a Qt binary to begin.');
+  logLine('info', 'NexaResource IDE v3.3.2 ready. Open a PE binary to begin.');
   let bridgeAttempt = 0;
   (function checkBridge() {
     const bridge = window.pywebview && window.pywebview.api;

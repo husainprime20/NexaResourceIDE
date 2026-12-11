@@ -29,9 +29,10 @@ def main():
         print(f"NOTE: host is {sys.platform}, not Windows — this produces a host "
               f"binary for validation only, not NexaResourceIDE.exe.\n")
 
-    # Ensure build deps exist
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet",
-                           "pywebview", "pefile", "zstandard", "pyelftools", "pyinstaller"])
+    # Use the repository's build lockstep so optional analysis dependencies
+    # are included in local EXEs as well as CI artifacts.
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "-r",
+                           os.path.join(ROOT, "requirements-build.txt")])
 
     print("Running PyInstaller…")
     subprocess.check_call([sys.executable, "-m", "PyInstaller",

@@ -87,6 +87,44 @@ def _assert_expected(path, expected_original):
         raise OSError("target changed since it was scanned; no replacement was made")
 
 
+def has_authenticode_certificate_table(image):
+    """Return True when a bounded WIN_CERTIFICATE Authenticode record exists.
+
+    This is only a structural presence check, not PKCS#7, certificate-chain,
+    or publisher-signature validation. The writer uses it conservatively:
+    changing a genuinely signed PE invalidates its signature, which may make
+    applications such as BlueStacks exit.
+    """
+    import pefile
+
+    pe = pefile.PE(data=bytes(image), fast_load=True)
+    try:
+        directories = getattr(pe.OPTIONAL_HEADER, 'DATA_DIRECTORY', ())
+        declared_count = int(getattr(pe.OPTIONAL_HEADER, 'NumberOfRvaAndSizes',
+                                    len(directories)) or 0)
+        if declared_count <= 4 or len(directories) <= 4:
+            return False
+        directory = directories[4]
+        offset = int(getattr(directory, 'VirtualAddress', 0) or 0)
+        size = int(getattr(directory, 'Size', 0) or 0)
+        end = offset + size
+        if offset <= 0 or offset & 7 or size < 8 or end < offset or end > len(image):
+            return False
+
+        cursor = offset
+        while cursor + 8 <= end:
+            length = struct.unpack_from('<I', image, cursor)[0]
+            revision, certificate_type = struct.unpack_from('<HH', image, cursor + 4)
+            if length < 8 or cursor + length > end:
+                return False
+            if revision == 0x0200 and certificate_type == 0x0002:
+                return True
+            cursor = (cursor + length + 7) & ~7
+        return False
+    finally:
+        pe.close()
+
+
 def _clear_readonly(path):
     """Best-effort: drop the Windows READONLY attribute (no-op elsewhere)."""
     if os.name != "nt":
@@ -260,6 +298,11 @@ def patch_file(path, file_info, new_content, clear_disk_cache=True):
     """
     with open(path, "rb") as fh:
         original_image = fh.read()
+    if has_authenticode_certificate_table(original_image):
+        return False, (f"refusing to patch {os.path.basename(path)}: a structurally plausible "
+                       f"Authenticode certificate record is present. This check does not validate "
+                       f"the signature; editing a genuinely signed PE may invalidate its "
+                       f"publisher signature and make the application exit. Target unchanged."), None
     data = bytearray(original_image)
 
     flags = file_info.get('flags')
@@ -347,4 +390,3 @@ def patch_file(path, file_info, new_content, clear_disk_cache=True):
                 f"{runtime.get('raw_units', 0)} raw QV4 unit(s) invalidated, "
                 f"{cache_count} disk cache file(s) cleared")
     return True, f"{msg} · backup: {os.path.basename(backup)}", backup
-

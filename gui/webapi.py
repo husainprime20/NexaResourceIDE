@@ -26,7 +26,7 @@ from gui.version import APP_NAME, APP_VERSION  # noqa: E402
 
 try:
     import pefile  # noqa: F401  (imported for early failure diagnostics)
-    from core import process_guard, qt_resources
+    from core import binary_analysis, pe_writer, process_guard, qt_resources
     HAVE_CORE = True
 except Exception:  # pragma: no cover - import failure path
     HAVE_CORE = False
@@ -184,6 +184,20 @@ class Api:
             process_guard.assert_not_running(path)
         except process_guard.ProcessCheckError as exc:
             raise RuntimeError(f'write refused; {exc}') from exc
+
+    @staticmethod
+    def _authenticode_refusal(target_path, image):
+        try:
+            if pe_writer.has_authenticode_certificate_table(image):
+                return (f"refusing to modify {os.path.basename(target_path)}: a structurally "
+                        f"plausible Authenticode certificate record is present. This check does "
+                        f"not validate the signature; editing a genuinely signed PE invalidates "
+                        f"its publisher signature and may make BlueStacks exit. Target unchanged; "
+                        f"use an unsigned test build or supported customization path instead.")
+        except Exception as exc:
+            return (f"refusing to modify {os.path.basename(target_path)} because the PE "
+                    f"signature metadata could not be checked safely: {exc}")
+        return None
 
     @staticmethod
     def _verify_strip_candidate(candidate, original, original_pools):
@@ -629,6 +643,68 @@ class Api:
             except (TypeError, ValueError, IndexError, RuntimeError) as exc:
                 return {'ok': False, 'error': str(exc)}
 
+    def binary_analysis(self):
+        """Return a read-only PE/CLR overview for the currently loaded image."""
+        with self._binary_write_lock:
+            if self._data is None:
+                return {'ok': False, 'error': 'Open a PE binary first'}
+            try:
+                report = binary_analysis.analyze_pe(self._data)
+                report['path'] = self._path or ''
+                report['name'] = os.path.basename(self._path or 'binary')
+                self._log('info', f"Static analysis ready — {report['architecture']} · "
+                                  f"{report['section_count']} sections · "
+                                  f"{report['import_count']} imports")
+                return report
+            except Exception as exc:
+                return {'ok': False, 'error': str(exc)}
+
+    def binary_strings(self, query='', encoding='both', start_offset=0, limit=200):
+        """Search printable strings in the exact image currently loaded."""
+        with self._binary_write_lock:
+            if self._data is None:
+                return {'ok': False, 'error': 'Open a PE binary first'}
+            try:
+                result = binary_analysis.search_strings(
+                    self._data, query=query, encoding=encoding,
+                    start_offset=start_offset, limit=limit)
+                result['name'] = os.path.basename(self._path or 'binary')
+                return result
+            except Exception as exc:
+                return {'ok': False, 'error': str(exc)}
+
+    def binary_disassemble(self, rva, max_instructions=160):
+        """Disassemble a bounded native-code window at an RVA (read-only)."""
+        with self._binary_write_lock:
+            if self._data is None:
+                return {'ok': False, 'error': 'Open a PE binary first'}
+            try:
+                return binary_analysis.disassemble_rva(
+                    self._data, rva, max_instructions=max_instructions)
+            except Exception as exc:
+                return {'ok': False, 'error': str(exc)}
+
+    def managed_members(self, query='', start=0, limit=200):
+        """Search CLR TypeDef/MethodDef metadata in the loaded image."""
+        with self._binary_write_lock:
+            if self._data is None:
+                return {'ok': False, 'error': 'Open a PE binary first'}
+            try:
+                return binary_analysis.managed_members(
+                    self._data, query=query, start=start, limit=limit)
+            except Exception as exc:
+                return {'ok': False, 'error': str(exc)}
+
+    def managed_il(self, token):
+        """Decode the managed IL body for one MethodDef metadata token."""
+        with self._binary_write_lock:
+            if self._data is None:
+                return {'ok': False, 'error': 'Open a PE binary first'}
+            try:
+                return binary_analysis.managed_il(self._data, token)
+            except Exception as exc:
+                return {'ok': False, 'error': str(exc)}
+
     # ── extraction / export ────────────────────────────────────────
     def extract_selected(self, pool_index, file_index):
         try:
@@ -750,6 +826,10 @@ class Api:
         except OSError as exc:
             return {'ok': False, 'error': f'Cannot read target binary {target_path}: {exc}',
                     'target': target_path, 'written': False}
+        signature_error = self._authenticode_refusal(target_path, before_bytes)
+        if signature_error:
+            return {'ok': False, 'error': signature_error, 'target': target_path,
+                    'written': False, 'restored': True}
         before_hash = hashlib.sha256(before_bytes).hexdigest()
 
         # Resolve every user-supplied tab against a fresh scan before staging.
@@ -1025,6 +1105,10 @@ class Api:
         except Exception as exc:
             return {'ok': False, 'error': f'Cannot read or scan {target_path}: {exc}',
                     'target': target_path, 'written': False}
+        signature_error = self._authenticode_refusal(target_path, before_bytes)
+        if signature_error:
+            return {'ok': False, 'error': signature_error, 'target': target_path,
+                    'written': False, 'restored': True}
         before_hash = hashlib.sha256(before_bytes).hexdigest()
 
         try:
@@ -1147,6 +1231,10 @@ class Api:
                 before_bytes = fh.read()
         except OSError as exc:
             return {'ok': False, 'error': f'Cannot read target binary {target_path}: {exc}'}
+        signature_error = self._authenticode_refusal(target_path, before_bytes)
+        if signature_error:
+            return {'ok': False, 'error': signature_error, 'target': target_path,
+                    'written': False, 'restored': True}
         before_hash = hashlib.sha256(before_bytes).hexdigest()
 
         # A prior process, external tool, or previous relocation may have

@@ -24,6 +24,8 @@ EXPECTED = {
     'start_scan', 'get_files', 'read_resource', 'preview_bytes',
     'extract_selected', 'extract_all', 'save_editor_copy',
     'patch_resource', 'rebuild_resources', 'strip_aot', 'hex_read', 'hex_search',
+    'binary_analysis', 'binary_strings', 'binary_disassemble',
+    'managed_members', 'managed_il',
     'win_minimize', 'win_toggle_max', 'win_close',
 }
 

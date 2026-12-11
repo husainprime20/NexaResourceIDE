@@ -5,13 +5,16 @@ Default boot: pywebview/HTML shell (gui/web). The legacy PySide6 UI is
 available at runtime via --legacy-qt but is intentionally not bundled.
 """
 import os
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 block_cipher = None
 root = os.path.abspath(os.path.dirname(SPEC))
 
-# zstandard ships a compiled backend; pull in its binaries + submodules.
+# zstandard and Capstone ship native libraries; collect package data and binaries.
 zs_datas, zs_binaries, zs_hidden = collect_all('zstandard')
+cap_datas, cap_binaries, cap_hidden = collect_all('capstone')
+dnfile_hidden = collect_submodules('dnfile')
+dncil_hidden = collect_submodules('dncil')
 # pywebview ships JS shims + platform backends; grab everything.
 web_datas, web_binaries, web_hidden = collect_all('webview')
 
@@ -28,20 +31,20 @@ if _yt_datas:
 a = Analysis(
     ['run_gui.py'],
     pathex=[root],
-    binaries=zs_binaries + web_binaries,
+    binaries=zs_binaries + cap_binaries + web_binaries,
     datas=[
         ('assets/icon.png', 'assets'),
         ('gui/web', 'gui/web'),          # HTML/CSS/JS frontend + icon
-    ] + _yt_datas + zs_datas + web_datas,
+    ] + _yt_datas + zs_datas + cap_datas + web_datas,
     hiddenimports=[
         'core', 'core.binary', 'core.qt_resources', 'core.qres_parser',
-        'pefile', 'pyelftools',
+        'core.binary_analysis', 'pefile', 'pyelftools', 'capstone', 'dnfile', 'dncil',
         'proxy_tools',
         'webview.platforms.winforms', 'webview.platforms.edgechromium',
         'webview.platforms.cocoa', 'webview.platforms.gtk',
         'webview.platforms.qt', 'webview.platforms.android',
         'gui.version', 'gui.webapi', 'gui.webshell',
-    ] + zs_hidden + web_hidden,
+    ] + zs_hidden + cap_hidden + dnfile_hidden + dncil_hidden + web_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

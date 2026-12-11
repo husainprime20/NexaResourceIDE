@@ -4,6 +4,7 @@
 Run with the project dependencies installed:
     python tools/check_qt_write.py
 """
+import hashlib
 import os
 import random
 import struct
@@ -14,7 +15,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core import pe_writer, process_guard, qt_resources
+from core import pe_relocate, pe_writer, process_guard, qt_resources
 from core.pe_writer import _fit_candidates, patch_entry
 from gui.webapi import Api
 
@@ -66,6 +67,28 @@ def resource_name(name):
         h ^= (h & 0xF0000000) >> 23
         h &= 0x0FFFFFFF
     return struct.pack('>HI', len(name), h) + value
+
+
+def add_structural_authenticode_record(image):
+    """Mark the fixture's security directory with a bounded WIN_CERTIFICATE header.
+
+    The 24-byte payload is synthetic: this tests refusal based on certificate
+    table structure, not PKCS#7 validity, certificate chains, or real signatures.
+    """
+    data = bytearray(image)
+    pe = __import__('pefile').PE(data=bytes(data), fast_load=True)
+    try:
+        directory = pe.OPTIONAL_HEADER.DATA_DIRECTORY[4]
+        offset = int(directory.VirtualAddress)
+        size = int(directory.Size)
+    finally:
+        pe.close()
+    if offset <= 0 or size < 8 or offset + size > len(data):
+        raise AssertionError('fixture does not contain a bounded security directory')
+    put32(data, offset, size)
+    put16(data, offset + 4, 0x0200)  # WIN_CERT_REVISION_2_0
+    put16(data, offset + 6, 0x0002)  # WIN_CERT_TYPE_PKCS_SIGNED_DATA
+    return bytes(data), offset
 
 
 def make_qv4_unit(source_name):
@@ -412,6 +435,54 @@ def main():
     assert candidates and all(name.startswith('qCompress-zlib-') for name, _ in candidates)
     for _name, payload in candidates:
         assert qt_quncompress(payload) == sample
+
+    # A structurally plausible Authenticode record triggers a conservative
+    # refusal. This synthetic WIN_CERTIFICATE checks that path only; it is not
+    # a valid PKCS#7 signature and proves no publisher/runtime behavior.
+    with tempfile.TemporaryDirectory(prefix='nexa-authenticode-refusal-') as temp:
+        target = os.path.join(temp, 'HD-Player.exe')
+        fixture, _link = make_pe_pool(target, with_certificate=True)
+        signed_image, cert_offset = add_structural_authenticode_record(fixture)
+        with open(target, 'wb') as fh:
+            fh.write(signed_image)
+        assert pe_writer.has_authenticode_certificate_table(signed_image)
+
+        malformed = bytearray(signed_image)
+        put32(malformed, cert_offset, 0xFFFFFFFF)
+        assert not pe_writer.has_authenticode_certificate_table(malformed)
+        # Existing PE-layout tests use an intentionally non-WIN_CERTIFICATE
+        # overlay; that must not be mistaken for a publisher signature.
+        assert not pe_writer.has_authenticode_certificate_table(fixture)
+
+        pools = qt_resources.scan_resources(target)
+        source_index = next(i for i, item in enumerate(pools[0]['files'])
+                            if item.get('path') == 'UiSettingsWindow.qml')
+        source_info = pools[0]['files'][source_index]
+        before_hash = hashlib.sha256(signed_image).hexdigest()
+
+        ok, message, backup = pe_writer.patch_file(
+            target, source_info, b'Window { property bool changed: true }\n')
+        assert not ok and 'Authenticode' in message and backup is None, (ok, message, backup)
+        ok, message, backup = pe_relocate.relocate_file(
+            target, source_info, b'oversized edit requiring relocation')
+        assert not ok and 'Authenticode' in message and backup is None, (ok, message, backup)
+
+        api = Api()
+        api._path = target
+        api._data = signed_image
+        api._pools = pools
+        patch = api.patch_resource(0, source_index, 'Window { property bool changed: true }\n')
+        rebuild = api.rebuild_resources([{
+            'pool_index': 0, 'file_index': source_index,
+            'content': 'Window { property bool changed: true }\n',
+        }])
+        strip = api.strip_aot()
+        for operation, result in (('Patch', patch), ('Rebuild', rebuild), ('Strip AOT', strip)):
+            assert not result.get('ok') and 'Authenticode' in result.get('error', ''), (operation, result)
+            assert result.get('written') is False, (operation, result)
+        with open(target, 'rb') as fh:
+            assert hashlib.sha256(fh.read()).hexdigest() == before_hash
+        assert not os.path.exists(target + '.bak'), 'signature refusal wrote a backup or target'
 
     # The process guard matches a full executable path, but fails closed when
     # Windows exposes only a same-named process (for example, access denied).
@@ -935,7 +1006,6 @@ def main():
         api._pools = qt_resources.scan_resources(exe)
         source_index = next(i for i, f in enumerate(api._pools[0]['files'])
                             if f['path'] == 'UiSettingsWindow.qml')
-        from core import pe_relocate
         real_verify = pe_relocate._verify_whole_pool
 
         def reject_candidate(*_args, **_kwargs):

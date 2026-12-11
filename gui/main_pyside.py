@@ -48,7 +48,7 @@ except ImportError:  # running with gui/ itself on sys.path
 try:
     from gui.version import APP_NAME, APP_VERSION  # single source of truth
 except Exception:
-    APP_NAME, APP_VERSION = "NexaResource IDE", "3.3.1"
+    APP_NAME, APP_VERSION = "NexaResource IDE", "3.3.2"
 
 COLOR_BG_MAIN = ui.BG
 COLOR_BG_SECONDARY = ui.BG2

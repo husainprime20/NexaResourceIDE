@@ -1,4 +1,7 @@
 pefile>=2023.2.7
 pyelftools>=0.29
 zstandard>=0.22
+capstone>=5.0.1,<6
+dnfile>=0.18,<1
+dncil>=1.0.2,<2
 pywebview==5.4

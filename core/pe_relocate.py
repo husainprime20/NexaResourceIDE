@@ -533,6 +533,13 @@ def relocate_file(path, file_info, new_content, backup_path=None, clear_disk_cac
     with open(path, 'rb') as fh:
         image = fh.read()
 
+    if pe_writer.has_authenticode_certificate_table(image):
+        return (False,
+                "refusing to relocate a PE with a structurally plausible Authenticode "
+                "certificate record; signature validity is not checked, and relocation "
+                "may invalidate a genuine publisher signature",
+                None)
+
     errors = []
     built = None
     try:

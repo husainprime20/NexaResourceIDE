@@ -10,7 +10,7 @@ if not exist venv (
 call venv\Scripts\activate.bat
 
 python -m pip install --upgrade pip || exit /b 1
-python -m pip install pywebview pefile pyelftools zstandard pyinstaller || exit /b 1
+python -m pip install -r requirements-build.txt || exit /b 1
 
 echo [NexaResource IDE] Building NexaResourceIDE.exe (onefile, windowed)...
 python -m PyInstaller --noconfirm --clean NexaResourceIDE.spec || exit /b 1

@@ -42,7 +42,7 @@ window.pywebview = { api: (() => {
   const encode64 = bytes => { let value = ''; bytes.forEach(byte => { value += String.fromCharCode(byte); }); return btoa(value); };
   let polls = 0, scanning = false, extracting = false, extractDone = false;
   return {
-    hello: async () => ({ name: 'NexaResource IDE', version: '3.3.1', core: true }),
+    hello: async () => ({ name: 'NexaResource IDE', version: '3.3.2', core: true }),
     current_path: async () => ({ path: 'D:/BlueStacks_msi5/HD-Player.exe' }),
     start_scan: async (p) => { scanning = true; polls = 0; extracting = false; extractDone = false; return { started: true, filePath: 'D:/BlueStacks_msi5/HD-Player.exe', fileName: 'HD-Player.exe' }; },
     poll: async () => {
@@ -97,6 +97,65 @@ window.pywebview = { api: (() => {
       return { ok: true, found: found >= 0, offset: found >= 0 ? found : null, length: needle.length, wrapped, size: raw.length,
         message: found >= 0 ? `Found at 0x${found.toString(16).toUpperCase()}` : 'No match' };
     },
+    binary_analysis: async () => ({
+      ok: true, name: 'HD-Player.exe', path: 'D:/BlueStacks_msi5/HD-Player.exe',
+      file_size: 183500000, sha256: 'a'.repeat(64), machine: 34404, architecture: 'x64',
+      pe32_plus: true, image_base: 5368709120,
+      entry_point: { rva: 4096, va: 5368713216, file_offset: 4096, section: '.text' },
+      subsystem: 'IMAGE_SUBSYSTEM_WINDOWS_GUI', built_utc: '2026-11-19T14:24:00+00:00', timestamp: 1795098240,
+      size_of_image: 141557760, size_of_headers: 1024, section_count: 4, sections_truncated: false,
+      sections: [
+        { name: '.text', rva: 4096, virtual_size: 135266304, raw_offset: 1024, raw_size: 135266304, entropy: 6.121, read: true, write: false, execute: true },
+        { name: '.rdata', rva: 135270400, virtual_size: 32768, raw_offset: 135267328, raw_size: 32768, entropy: 5.411, read: true, write: false, execute: false },
+        { name: '.data', rva: 135303168, virtual_size: 65536, raw_offset: 135300096, raw_size: 65536, entropy: 3.722, read: true, write: true, execute: false },
+        { name: '.rsrc', rva: 135368704, virtual_size: 8192, raw_offset: 135365632, raw_size: 8192, entropy: 4.920, read: true, write: false, execute: false },
+      ],
+      import_count: 1240, imports_truncated: false, imports: [
+        { dll: 'KERNEL32.dll', name: 'CreateFileW', ordinal: null, iat_rva: 1052672, file_offset: 1052672 },
+        { dll: 'USER32.dll', name: 'MessageBoxW', ordinal: null, iat_rva: 1052680, file_offset: 1052680 },
+      ],
+      export_count: 2, exports_truncated: false, exports: [
+        { name: 'DllCanUnloadNow', ordinal: 1, rva: 40960, file_offset: 38912, forwarder: null },
+        { name: 'DllGetClassObject', ordinal: 2, rva: 41024, file_offset: 38976, forwarder: null },
+      ],
+      overlay: { offset: 135373824, size: 48126176 },
+      security_directory: { plausible_certificate_record: false },
+      aslr: true, dep: true, cfg: true, large_address_aware: true, warnings: [],
+      managed: { present: true, parsed: true, runtime: '2.5', metadata_version: 'v4.0.30319',
+        types: 2543, methods: 12120, il_only: true, entry_point: '0x06000123', entry_point_is_token: true,
+        metadata_rva: 135300000, metadata_size: 262144,
+        assemblies: [{ name: 'HD-Player', version: '1.0.0.0', culture: '' }],
+        tables: [{ name: 'Module', count: 1 }, { name: 'TypeDef', count: 2543 }, { name: 'MethodDef', count: 12120 }, { name: 'Assembly', count: 1 }] },
+    }),
+    binary_strings: async (query, encoding = 'both', start = 0) => ({
+      ok: true, query, encoding, next_offset: start + 128, has_more: false, file_size: 183500000,
+      strings: [{ offset: 128, end_offset: 150, encoding: 'ascii', length: 22, text: 'BlueStacks Runtime API', truncated: false }],
+    }),
+    binary_disassemble: async (rva) => ({
+      ok: true, architecture: 'x64', rva, file_offset: 4096, bytes_read: 512,
+      executable_section: true, section: '.text', truncated: false,
+      instructions: [
+        { rva, file_offset: 4096, bytes: '48 31 C0', mnemonic: 'xor', operands: 'rax, rax', kind: 'instruction', target: null },
+        { rva: rva + 3, file_offset: 4099, bytes: 'E8 06 00 00 00', mnemonic: 'call', operands: '0x14000100e', kind: 'call', target: rva + 14 },
+        { rva: rva + 8, file_offset: 4104, bytes: 'C3', mnemonic: 'ret', operands: '', kind: 'return', target: null },
+      ],
+    }),
+    managed_members: async (query = '', start = 0) => {
+      const all = [
+        { type: 'BlueStacks.Core.Player', name: 'Main', full_name: 'BlueStacks.Core.Player::Main', token: 100663297, rva: 4096, file_offset: 4096, has_body: true },
+        { type: 'BlueStacks.Core.Player', name: 'Initialize', full_name: 'BlueStacks.Core.Player::Initialize', token: 100663298, rva: 8192, file_offset: 8192, has_body: true },
+      ].filter(row => !query || row.full_name.toLowerCase().includes(query.toLowerCase()));
+      const members = all.slice(start, start + 200);
+      return { ok: true, query, start, total: all.length, has_more: start + members.length < all.length, members };
+    },
+    managed_il: async (token) => ({
+      ok: true, token, name: 'Main', rva: 4096, file_offset: 4096, code_size: 12, header_size: 1, max_stack: 8,
+      instructions: [
+        { offset: 0, bytes: '02', opcode: 'ldarg.0', operand: '' },
+        { offset: 1, bytes: '28 01 00 00 0A', opcode: 'call', operand: 'System.Console::WriteLine' },
+        { offset: 6, bytes: '2A', opcode: 'ret', operand: '' },
+      ], truncated: false, note: 'Managed IL listing only; no C# decompilation or runtime analysis.',
+    }),
     extract_selected: async () => ({ path: 'D:/out/main.qml' }),
     extract_all: async () => { extracting = true; return { started: true, dir: 'D:/out' }; },
     save_editor_copy: async (n) => ({ path: 'D:/out/' + n }),
@@ -174,6 +233,36 @@ def main():
         page.wait_for_function("document.querySelector('#hexFindStatus').classList.contains('good')")
         page.screenshot(path=os.path.join(OUT, '04-binary-hex.png'), full_page=False)
         print('saved 04-binary-hex.png')
+
+        # Exercise the built-in static analysis workbench through the Tools menu.
+        page.click('.menu-btn[data-menu="mTools"]')
+        page.click('#mTools [data-cmd="binaryAnalysis"]')
+        page.wait_for_selector('#analysisModal.on .analysis-kpis', timeout=10000)
+        page.screenshot(path=os.path.join(OUT, '05-analysis-overview.png'), full_page=False)
+        print('saved 05-analysis-overview.png')
+
+        page.click('[data-analysis-tab="symbols"]')
+        page.wait_for_selector('#analysisBody table tbody tr', timeout=10000)
+        page.click('[data-analysis-tab="strings"]')
+        page.wait_for_selector('#analysisStringResults table tbody tr', timeout=10000)
+        page.fill('#analysisStringQuery', 'BlueStacks')
+        page.click('#analysisStringSearch')
+        page.wait_for_selector('#analysisStringResults table tbody tr', timeout=10000)
+        page.screenshot(path=os.path.join(OUT, '06-analysis-strings.png'), full_page=False)
+        print('saved 06-analysis-strings.png')
+
+        page.click('[data-analysis-tab="native"]')
+        page.wait_for_selector('#analysisNativeResults table tbody tr', timeout=10000)
+        page.screenshot(path=os.path.join(OUT, '07-analysis-native.png'), full_page=False)
+        print('saved 07-analysis-native.png')
+
+        page.click('[data-analysis-tab="dotnet"]')
+        page.wait_for_selector('#analysisMemberResults table tbody tr', timeout=10000)
+        page.screenshot(path=os.path.join(OUT, '08-analysis-dotnet.png'), full_page=False)
+        page.click('#analysisMemberResults [data-il-token]')
+        page.wait_for_selector('#analysisIlPanel table tbody tr', timeout=10000)
+        page.screenshot(path=os.path.join(OUT, '09-analysis-il.png'), full_page=False)
+        print('saved 08-analysis-dotnet.png and 09-analysis-il.png')
 
         if errors:
             print('PAGE ERRORS:', errors)
